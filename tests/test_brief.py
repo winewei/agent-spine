@@ -1116,3 +1116,351 @@ def test_config_priority_cli_over_env_over_file(tmp_path: Path, monkeypatch, cap
     assert code == 0
     assert out_cli["host"] == "cli-host"
     assert out_cli["repo_path"] == str(clones["repo-cli"].resolve())
+
+
+# ============================================================
+# 10. PR #28 Review Findings (P2) 回归测试
+# ============================================================
+
+
+@pytest.mark.parametrize("layout", ["{host}/{task_id}", "prefix-{task_id}"])
+def test_local_mode_custom_and_embedded_layout_roundtrip(
+    tmp_path: Path, monkeypatch, capsys, layout: str
+):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "pack",
+            "--slug",
+            "custom-layout",
+            "--summary",
+            f"本地自定义 layout={layout}",
+            "--host",
+            "local-node",
+            "--layout",
+            layout,
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    brief_id = pack_out["brief_id"]
+    if layout == "prefix-{task_id}":
+        assert Path(pack_out["brief_dir"]).name == f"prefix-{brief_id}"
+    else:
+        assert Path(pack_out["brief_dir"]).parent.name == "local-node"
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "按 layout 命中记录",
+            "--host",
+            "local-node",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["status"] == "DONE"
+
+    code, insp_out = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "inspect",
+            "--brief",
+            brief_id,
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["brief_id"] == brief_id
+    assert insp_out["status"] == "DONE"
+    assert insp_out["done"] is True
+
+
+def test_branch_mr_embedded_layout_roundtrip(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "mr-embed",
+            "--summary",
+            "branch-mr 嵌入 layout",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--layout",
+            "{host}/prefix-{task_id}",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    brief_id = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "嵌入 layout record 完成",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["synced"] is True
+
+    code, insp_out = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            brief_id,
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["brief_id"] == brief_id
+    assert insp_out["status"] == "DONE"
+    assert insp_out["done"] is True
+
+
+@pytest.mark.parametrize("mode", ["none", "branch-mr"])
+def test_verify_failed_clears_stale_done_marker(tmp_path: Path, monkeypatch, capsys, mode: str):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+    extra_args: list[str] = []
+    if mode == "branch-mr":
+        _, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+        repo = clones["node-a"]
+        extra_args = [
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ]
+    base_prefix = ["--task-log-dir", str(log_dir)] if mode == "none" else []
+
+    code, pack_out = _run_json(
+        [
+            *base_prefix,
+            "brief",
+            "pack",
+            "--slug",
+            f"stale-done-{mode}",
+            "--summary",
+            "验证失败应清除残留 DONE",
+            "--verify",
+            "python3 -c 'import sys; sys.exit(5)'",
+            *extra_args,
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    brief_id = pack_out["brief_id"]
+
+    # 先以 --skip-verify-reason 标 DONE 生成 DONE 标记
+    code, done_out = _run_json(
+        [
+            *base_prefix,
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "先跳过校验",
+            "--skip-verify-reason",
+            "initial skip",
+            *extra_args,
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    if mode == "none":
+        assert (Path(pack_out["brief_dir"]) / "DONE").is_file()
+
+    insp_args = [*base_prefix, "brief", "inspect", "--brief", brief_id]
+    if mode == "branch-mr":
+        insp_args.extend(["--repo-path", str(repo), "--sync-mode", "branch-mr"])
+    code, insp_done = _run_json(insp_args, capsys=capsys)
+    assert code == 0
+    assert insp_done["status"] == "DONE"
+    assert insp_done["done"] is True
+
+    # 再次 record --status DONE 触发 VERIFY_FAILED，应删除旧 DONE
+    code, fail_out = _run_json(
+        [
+            *base_prefix,
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "复跑校验失败",
+            *extra_args,
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert fail_out["status"] == "VERIFY_FAILED"
+    if mode == "none":
+        assert not (Path(pack_out["brief_dir"]) / "DONE").exists()
+    else:
+        assert fail_out["synced"] is True
+
+    code, insp_fail = _run_json(insp_args, capsys=capsys)
+    assert code == 0
+    assert insp_fail["status"] == "VERIFY_FAILED"
+    assert insp_fail["done"] is False
+
+
+def test_rebase_push_verify_failed_syncs_and_clears_done_across_hosts(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "rp-verify-fail",
+            "--summary",
+            "双主机 rebase-push 失败产物同步",
+            "--verify",
+            "python3 -c 'import sys; sys.exit(9)'",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    brief_id = pack_out["brief_id"]
+
+    # host-b 先跳过校验标 DONE 并推至远端
+    code, done_b = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "先跳过校验",
+            "--skip-verify-reason",
+            "temp skip",
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert done_b["synced"] is True
+
+    # host-b 再执行会失败的 verify，触发 VERIFY_FAILED 并同步删除 DONE 与推送失败产物
+    code, fail_b = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "校验失败须推送",
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert fail_b["error"] == "verify_failed"
+    assert fail_b["status"] == "VERIFY_FAILED"
+    assert fail_b["synced"] is True
+    assert fail_b["sync_mode"] == "rebase-push"
+    assert fail_b["sync_commit"]
+    assert fail_b["sync_branch"] == "main"
+    assert _git(repo_b, "status", "--porcelain").stdout.strip() == ""
+
+    # host-a inspect 直接拉取并看到 VERIFY_FAILED 与 done=False
+    code, insp_a = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            brief_id,
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_a["status"] == "VERIFY_FAILED"
+    assert insp_a["done"] is False
+    assert insp_a["verify_rc"] == 9

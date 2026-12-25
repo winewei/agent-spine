@@ -406,11 +406,11 @@ def _pre_sync_rebase_push(eff: EffectiveBriefConfig) -> bool:
 def _stage_and_commit_only(
     repo: Path, rel_task_dir: str, host: str, slug: str, phase: str
 ) -> None:
-    add_proc = _run_git(repo, "add", "--", rel_task_dir)
+    add_proc = _run_git(repo, "add", "-A", "--", rel_task_dir)
     if add_proc.returncode != 0:
         raise BriefError(
             "git_sync_failed",
-            f"git add -- {rel_task_dir} 失败：{_git_err_detail(add_proc)}",
+            f"git add -A -- {rel_task_dir} 失败：{_git_err_detail(add_proc)}",
             exit_code=1,
         )
     diff_proc = _run_git(repo, "diff", "--cached", "--quiet", "--", rel_task_dir)
@@ -693,8 +693,19 @@ def _find_task_dir_in_root(root: Path, task_id: str, preferred_host: str | None)
             return None
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = sorted(d for d in dirnames if d != ".git")
-            if Path(dirpath).name == task_id and META_FILENAME in filenames:
-                return Path(dirpath).resolve()
+            if META_FILENAME not in filenames:
+                continue
+            dir_path = Path(dirpath)
+            dir_name = dir_path.name
+            if dir_name == task_id:
+                return dir_path.resolve()
+            if task_id in dir_name:
+                try:
+                    meta_obj = json.loads((dir_path / META_FILENAME).read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(meta_obj, dict) and meta_obj.get("brief_id") == task_id:
+                    return dir_path.resolve()
         return None
 
     if preferred_host:
@@ -758,11 +769,11 @@ def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
         if hit is not None:
             return hit
 
-    fallback = (eff.local_briefs_root / task_id).resolve()
-    if not fallback.is_relative_to(eff.local_briefs_root.resolve()):
-        raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
-    if (fallback / META_FILENAME).is_file() or (fallback / BRIEF_FILENAME).is_file():
-        return fallback
+    local_hit = _find_task_dir_in_root(eff.local_briefs_root, task_id, eff.host)
+    if local_hit is not None:
+        if not local_hit.is_relative_to(eff.local_briefs_root.resolve()):
+            raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
+        return local_hit
 
     raise BriefError("brief_not_found", f"未找到 task_id 对应的任务：{task_id}", exit_code=3)
 
@@ -818,25 +829,34 @@ def _find_branch_mr_meta(
         tree_proc = _run_git(repo, "ls-tree", "-r", "--name-only", ref)
         if tree_proc.returncode != 0:
             continue
-        meta_rel: str | None = None
+        exact_matches: list[str] = []
+        embedded_matches: list[str] = []
         for entry in tree_proc.stdout.splitlines():
             parts = entry.split("/")
-            if len(parts) >= 2 and parts[-1] == META_FILENAME and parts[-2] == task_id:
-                meta_rel = entry
-                break
-        if not meta_rel:
-            continue
-        show_proc = _run_git(repo, "show", f"{ref}:{meta_rel}")
-        if show_proc.returncode != 0:
-            continue
-        try:
-            meta = json.loads(show_proc.stdout)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(meta, dict):
-            continue
-        rel_task_dir = meta_rel.rsplit("/", 1)[0]
-        return br, ref, rel_task_dir, meta
+            if len(parts) < 2 or parts[-1] != META_FILENAME:
+                continue
+            parent_name = parts[-2]
+            if parent_name == task_id:
+                exact_matches.append(entry)
+            elif task_id in parent_name:
+                embedded_matches.append(entry)
+        for meta_rel, require_brief_id in [
+            *((m, False) for m in exact_matches),
+            *((m, True) for m in embedded_matches),
+        ]:
+            show_proc = _run_git(repo, "show", f"{ref}:{meta_rel}")
+            if show_proc.returncode != 0:
+                continue
+            try:
+                meta = json.loads(show_proc.stdout)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if require_brief_id and meta.get("brief_id") != task_id:
+                continue
+            rel_task_dir = meta_rel.rsplit("/", 1)[0]
+            return br, ref, rel_task_dir, meta
 
     return None
 
@@ -1567,6 +1587,13 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "verify_log": verify_log_path,
             "recorded_at": now_iso,
         }
+        fail_sync_info: dict = {
+            "synced": False,
+            "sync_mode": eff.sync_mode,
+            "sync_commit": None,
+            "sync_branch": meta.get("sync_branch"),
+            "mr_url": None,
+        }
         if eff.sync_mode == "branch-mr" and rel_task_dir:
             task_branch = (
                 branch_mr_hit[0]
@@ -1578,8 +1605,9 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                 if verify_log_text is not None:
                     _atomic_write_text(brief_dir / VERIFY_LOG_FILENAME, verify_log_text)
                 _atomic_write_json(result_json_path, fail_payload)
+                done_marker_path.unlink(missing_ok=True)
 
-            _run_in_branch_mr(
+            fail_sync_info = _run_in_branch_mr(
                 eff,
                 task_branch=task_branch,
                 rel_task_dir=rel_task_dir,
@@ -1587,8 +1615,13 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                 phase="record",
                 write_fn=_write_fail,
             )
+        elif eff.sync_mode == "rebase-push" and rel_task_dir:
+            _atomic_write_json(result_json_path, fail_payload)
+            done_marker_path.unlink(missing_ok=True)
+            fail_sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
         else:
             _atomic_write_json(result_json_path, fail_payload)
+            done_marker_path.unlink(missing_ok=True)
         err_out: dict = {
             "ok": False,
             "error": "verify_failed",
@@ -1598,6 +1631,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "verify_rc": verify_rc,
             "verify_log": verify_log_path,
             "result_json_path": str(result_json_path),
+            **fail_sync_info,
         }
         return err_out, 1
 
