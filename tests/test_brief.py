@@ -2984,3 +2984,147 @@ def test_branch_mr_single_branch_clone_fetches_task_ref(
     )
     assert code == 0
     assert rec_out["status"] == "DONE"
+
+
+def test_branch_mr_unicode_layout_bare_task_id(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """branch-mr 下使用含中文的 layout（如 任务/{task_id}）时，按裸 task_id 执行 inspect 与 record 均须命中。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("repo",))
+    repo = clones["repo"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "uni-task",
+            "--summary",
+            "中文目录布局测试",
+            "--body",
+            "内容",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--layout",
+            "任务/{task_id}",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, insp_out = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["brief_id"] == bid
+    assert insp_out["status"] == "PENDING"
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "中文布局记录通过",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["status"] == "DONE"
+
+
+def test_rebase_push_rejects_done_when_remote_changes_during_verify(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """rebase-push 下若校验期间另一克隆向远端推送了新代码，须拒绝直接 rebase 发布未复验的 DONE。"""
+    import shlex
+    import sys
+
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+
+    pusher = tmp_path / "verify_with_concurrent_push.py"
+    pusher.write_text(
+        "import pathlib, subprocess\n"
+        f"rb = pathlib.Path({str(repo_b)!r})\n"
+        "(rb / 'check.py').write_text('import sys; sys.exit(9)\\n', encoding='utf-8')\n"
+        "subprocess.run(['git', '-C', str(rb), 'add', 'check.py'], check=True)\n"
+        "subprocess.run(['git', '-C', str(rb), 'commit', '-q', '-m', 'break check concurrently'], check=True)\n"
+        "subprocess.run(['git', '-C', str(rb), 'push', '-q', 'origin', 'main'], check=True)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(repo_a)
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "concurrent-base",
+            "--summary",
+            "测试校验期间远端基线变更拦截",
+            "--verify",
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(pusher))}",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    _git(repo_b, "pull", "--rebase", "origin", "main")
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "远端变更后不应发布 DONE",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_out["error"] == "verify_base_changed"
+    assert not (Path(pack_out["brief_dir"]) / "DONE").exists()

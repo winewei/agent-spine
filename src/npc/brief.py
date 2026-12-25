@@ -448,11 +448,39 @@ def _short_head(repo: Path) -> str:
 
 
 def _post_write_rebase_push(
-    eff: EffectiveBriefConfig, rel_task_dir: str, slug: str, phase: str
+    eff: EffectiveBriefConfig,
+    rel_task_dir: str,
+    slug: str,
+    phase: str,
+    *,
+    verified_base_sha: str | None = None,
+    done_marker_path: Path | None = None,
 ) -> dict:
     assert eff.repo_path is not None
     repo = eff.repo_path
     _ensure_on_target_branch(repo, eff.branch)
+
+    def _check_verified_base_unchanged(*, rollback_commit: bool) -> bool:
+        has_remote = _fetch_remote_branch(repo, eff.remote, eff.branch)
+        if not (has_remote and verified_base_sha):
+            return has_remote
+        rem_proc = _run_git(repo, "rev-parse", f"refs/remotes/{eff.remote}/{eff.branch}")
+        rem_sha = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
+        if rem_sha and rem_sha != verified_base_sha:
+            if rollback_commit:
+                _run_git(repo, "reset", "--mixed", verified_base_sha)
+            if done_marker_path is not None:
+                done_marker_path.unlink(missing_ok=True)
+            raise BriefError(
+                "verify_base_changed",
+                f"校验后远端 {eff.remote}/{eff.branch} 基线已变更为 {rem_sha[:8]}（已校验基线 {verified_base_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 record",
+                exit_code=1,
+            )
+        return has_remote
+
+    if verified_base_sha:
+        _check_verified_base_unchanged(rollback_commit=False)
+
     _stage_and_commit_only(repo, rel_task_dir, eff.host, slug, phase)
 
     push_refspec = f"refs/heads/{eff.branch}:refs/heads/{eff.branch}"
@@ -460,7 +488,7 @@ def _post_write_rebase_push(
     last_err = ""
     for attempt in range(2):
         _ensure_on_target_branch(repo, eff.branch)
-        has_remote_branch = _fetch_remote_branch(repo, eff.remote, eff.branch)
+        has_remote_branch = _check_verified_base_unchanged(rollback_commit=True)
         if has_remote_branch:
             pull_proc = _run_git(
                 repo, "pull", "--rebase", "--autostash", eff.remote, eff.branch
@@ -961,12 +989,14 @@ def _find_branch_mr_meta(
                 seen_refs.add(br)
 
     for br, ref in candidates:
-        tree_proc = _run_git(repo, "ls-tree", "-r", "--name-only", ref)
+        tree_proc = _run_git(repo, "ls-tree", "-r", "-z", "--name-only", ref)
         if tree_proc.returncode != 0:
             continue
         exact_matches: list[str] = []
         embedded_matches: list[str] = []
-        for entry in tree_proc.stdout.splitlines():
+        for entry in tree_proc.stdout.split("\x00"):
+            if not entry:
+                continue
             parts = entry.split("/")
             if len(parts) < 2 or parts[-1] != META_FILENAME:
                 continue
@@ -1824,9 +1854,9 @@ def _execute_verify_for_record(
     meta: dict,
     eff: EffectiveBriefConfig,
     timeout: int,
-) -> tuple[int, str]:
+) -> tuple[int, str, str | None]:
     """执行 ``record`` 校验：若校验目录位于同步仓内，则在干净临时 worktree（``HEAD``）中执行，
-    防止未提交的本地改动参与认证即将发布的修订。
+    防止未提交的本地改动参与认证即将发布的修订。返回 ``(rc, log_text, verified_head_sha)``。
     """
     verify_cwd = _resolve_verify_cwd(meta, eff)
     if (
@@ -1836,6 +1866,8 @@ def _execute_verify_for_record(
     ):
         repo_root = eff.repo_path.resolve()
         rel_cwd = verify_cwd.resolve().relative_to(repo_root)
+        head_proc = _run_git(repo_root, "rev-parse", "HEAD")
+        verified_head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
         tmp_wt = Path(tempfile.mkdtemp(prefix="npc-brief-verify-"))
         try:
             add_proc = _run_git(repo_root, "worktree", "add", "--detach", str(tmp_wt), "HEAD")
@@ -1846,11 +1878,13 @@ def _execute_verify_for_record(
                     exit_code=1,
                 )
             clean_cwd = (tmp_wt / rel_cwd) if (tmp_wt / rel_cwd).is_dir() else tmp_wt
-            return _execute_verify_cmd(verify_cmd, clean_cwd, timeout)
+            rc, log_text = _execute_verify_cmd(verify_cmd, clean_cwd, timeout)
+            return rc, log_text, verified_head_sha
         finally:
             _run_git(repo_root, "worktree", "remove", "--force", str(tmp_wt))
             shutil.rmtree(tmp_wt, ignore_errors=True)
-    return _execute_verify_cmd(verify_cmd, verify_cwd, timeout)
+    rc, log_text = _execute_verify_cmd(verify_cmd, verify_cwd, timeout)
+    return rc, log_text, None
 
 
 def _record(args: argparse.Namespace) -> tuple[dict, int]:
@@ -2029,7 +2063,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                     )
             _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
             if should_verify and verify_cmd:
-                verify_rc, verify_log_text = _execute_verify_for_record(
+                verify_rc, verify_log_text, _ = _execute_verify_for_record(
                     verify_cmd, meta, eff, args.verify_timeout
                 )
                 _atomic_write_text(log_file, verify_log_text)
@@ -2056,8 +2090,9 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             sync_hint = _sync_hint(eff.repo_path, eff.remote, task_branch)
     else:
         _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
+        verified_base_sha: str | None = None
         if should_verify and verify_cmd:
-            verify_rc, verify_log_text = _execute_verify_for_record(
+            verify_rc, verify_log_text, verified_base_sha = _execute_verify_for_record(
                 verify_cmd, meta, eff, args.verify_timeout
             )
             _atomic_write_text(log_file, verify_log_text)
@@ -2073,7 +2108,14 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         _atomic_write_json(result_json_path, _build_result_payload())
         _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
         if eff.sync_mode == "rebase-push" and rel_task_dir:
-            sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
+            sync_info = _post_write_rebase_push(
+                eff,
+                rel_task_dir,
+                slug,
+                "record",
+                verified_base_sha=verified_base_sha if args.status == "DONE" else None,
+                done_marker_path=done_marker_path,
+            )
             if eff.repo_path is not None:
                 sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
 
