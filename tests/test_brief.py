@@ -2658,3 +2658,105 @@ def test_branch_mr_record_rebases_verify_cwd_onto_recording_clone(
     assert code == 1
     assert rec_out["error"] == "verify_failed"
     assert rec_out["verify_rc"] == 9
+
+
+def test_branch_mr_record_reloads_updated_meta_after_sync(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """branch-mr 下 clone-a 停留在陈旧任务分支而 clone-b 更新并推送了 meta.json，clone-a record 须重载新 meta。"""
+    import shlex
+    import sys
+
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 1. clone-a pack（初始 verify_cmd 退出 0）并留在任务分支
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "stale-meta",
+            "--summary",
+            "验证同步后重载 meta.json",
+            "--verify",
+            f"{shlex.quote(sys.executable)} -c 'import sys; sys.exit(0)'",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    task_branch = pack_out["sync_branch"]
+    rel_meta = Path(pack_out["meta_json_path"]).relative_to(repo_a)
+    _git(repo_a, "checkout", task_branch)
+
+    # 2. clone-b 把远端任务分支上的 meta.json 改为 verify_cmd 退出 9 并更新 reply_chain
+    _git(repo_b, "fetch", "origin", task_branch)
+    _git(repo_b, "checkout", "-B", task_branch, f"origin/{task_branch}")
+    meta_b_path = repo_b / rel_meta
+    meta_b = json.loads(meta_b_path.read_text(encoding="utf-8"))
+    meta_b["verify_cmd"] = f"{shlex.quote(sys.executable)} -c 'import sys; sys.exit(9)'"
+    meta_b["reply_chain"] = ["new-lead"]
+    meta_b_path.write_text(json.dumps(meta_b, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _git(repo_b, "add", str(rel_meta))
+    _git(repo_b, "commit", "-m", "update verify_cmd and reply_chain")
+    _git(repo_b, "push", "origin", task_branch)
+
+    # 3. clone-a 在陈旧任务分支上 record：必须同步后重载新 meta.json 并拦截 rc=9
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            str(repo_a / rel_meta),
+            "--status",
+            "DONE",
+            "--summary",
+            "应执行新 verify_cmd 并失败",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_out["error"] == "verify_failed"
+    assert rec_out["verify_rc"] == 9
+
+    # 4. 跳过校验记录时，callback_target 也来自刷新后的 reply_chain=["new-lead"]
+    code, skip_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            str(repo_a / rel_meta),
+            "--status",
+            "BLOCKED",
+            "--summary",
+            "验证路由也已刷新",
+            "--skip-verify-reason",
+            "test-routing",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert skip_out["callback_target"] == "new-lead"

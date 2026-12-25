@@ -1973,7 +1973,22 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         )
 
         def _write_branch_mr() -> None:
+            nonlocal meta, brief_id, slug, verify_cmd, should_verify
             nonlocal verify_rc, verify_log_path, verify_log_text, verify_failed
+            if meta_path.is_file():
+                try:
+                    refreshed = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as e:
+                    raise BriefError("invalid_meta", f"meta.json 解析失败：{e}", exit_code=1) from e
+                if isinstance(refreshed, dict):
+                    meta = refreshed
+                    brief_id = str(meta.get("brief_id") or brief_dir.name)
+                    slug = str(meta.get("slug") or brief_id)
+                    verify_cmd = meta.get("verify_cmd")
+                    should_verify = bool(verify_cmd) and (
+                        bool(args.run_verify)
+                        or (args.status == "DONE" and not verify_skipped_reason)
+                    )
             _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
             if should_verify and verify_cmd:
                 verify_rc, verify_log_text = _execute_verify_cmd(
