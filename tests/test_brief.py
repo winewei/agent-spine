@@ -1655,3 +1655,113 @@ def test_cross_host_explicit_sha_must_contain_file(tmp_path: Path, monkeypatch, 
     assert code == 0
     assert ok_out["cross_host"] is True
     assert any(p.endswith(f"@{containing_sha}") for p in ok_out["paths"])
+
+
+def test_branch_mr_inspect_refreshes_remote_when_checked_out_locally(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """branch-mr 下 host-a 检出任务分支后，host-b 推送 DONE；host-a inspect 应拉取远端结果且不破坏本地工作区。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("host_a", "host_b"))
+    repo_a = clones["host_a"]
+    repo_b = clones["host_b"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 1. host-a pack
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "checkedout",
+            "--summary",
+            "host-a 打包并留在任务分支",
+            "--body",
+            "正文",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    task_branch = pack_out["sync_branch"]
+    brief_dir_a = Path(pack_out["brief_dir"])
+
+    # host-a 手动检出任务分支（目录存在于本地工作区，且有一个无关未跟踪文件）
+    _git(repo_a, "checkout", task_branch)
+    assert brief_dir_a.is_dir()
+    unrelated = repo_a / "scratch.txt"
+    unrelated.write_text("keep-me\n", encoding="utf-8")
+
+    # 2. host-b record DONE 并推送到远端任务分支
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "host-b 已完成并推送",
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 3. host-a 即使当前检出在陈旧任务分支，inspect --brief <brief_dir> 仍能看到远端 DONE，且不丢本地文件
+    code, insp_out = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            str(brief_dir_a),
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["status"] == "DONE"
+    assert insp_out["done"] is True
+    assert insp_out["summary"] == "host-b 已完成并推送"
+    assert unrelated.read_text(encoding="utf-8") == "keep-me\n"
+    assert _git(repo_a, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == task_branch
+
+    # 4. 若 host-a 在任务目录内有未提交本地修改，inspect 保留本地视角且不丢改动
+    local_result = brief_dir_a / "RESULT.json"
+    local_result.write_text(
+        json.dumps({"status": "BLOCKED", "summary": "本地未提交草稿"}),
+        encoding="utf-8",
+    )
+    code, local_insp = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            str(brief_dir_a),
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert local_insp["status"] == "BLOCKED"
+    assert local_insp["summary"] == "本地未提交草稿"
+    assert local_result.is_file()

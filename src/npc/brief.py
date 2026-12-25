@@ -1869,6 +1869,26 @@ def _inspect(args: argparse.Namespace) -> dict | str:
         branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
         if branch_mr_hit is None:
             raise
+    else:
+        if (
+            eff.sync_mode == "branch-mr"
+            and eff.repo_path is not None
+            and brief_dir.is_relative_to(eff.repo_path.resolve())
+        ):
+            rel_local = brief_dir.relative_to(eff.repo_path.resolve()).as_posix()
+            st_local = _run_git(eff.repo_path, "status", "--porcelain", "--", rel_local)
+            if st_local.returncode == 0 and not st_local.stdout.strip():
+                remote_hit = _find_branch_mr_meta(eff, args.brief)
+                if remote_hit is not None:
+                    hit_br, hit_ref, _hit_rel, _hit_meta = remote_hit
+                    if hit_ref.startswith(f"{eff.remote}/"):
+                        cur_proc = _run_git(eff.repo_path, "rev-parse", "--abbrev-ref", "HEAD")
+                        cur_br = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+                        anc = _run_git(eff.repo_path, "merge-base", "--is-ancestor", "HEAD", hit_ref)
+                        if cur_br != hit_br or anc.returncode == 0:
+                            branch_mr_hit = remote_hit
+
+    if branch_mr_hit is not None:
         assert eff.repo_path is not None
         _, git_ref, hit_rel_dir, meta = branch_mr_hit
         brief_dir = (eff.repo_path / hit_rel_dir).resolve()
