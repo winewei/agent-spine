@@ -1765,3 +1765,222 @@ def test_branch_mr_inspect_refreshes_remote_when_checked_out_locally(
     assert local_insp["status"] == "BLOCKED"
     assert local_insp["summary"] == "本地未提交草稿"
     assert local_result.is_file()
+
+
+# ============================================================
+# 12. PR #28 第 4 轮 P1 + 2×P2 回归测试
+# ============================================================
+
+
+def test_branch_mr_record_preserves_unpushed_local_commits(
+    tmp_path: Path, monkeypatch, capsys
+):
+    bare, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "keep-local",
+            "--summary",
+            "branch-mr 保留本地未推送提交",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    task_branch = pack_out["sync_branch"]
+
+    # 在本地任务分支新增一个未推送提交 extra.txt
+    _git(repo, "checkout", task_branch)
+    (repo / "extra.txt").write_text("unpushed local work\n", encoding="utf-8")
+    _git(repo, "add", "extra.txt")
+    _git(repo, "commit", "-m", "local unpushed commit")
+
+    # 切回 main 后执行 record DONE，应保留 extra.txt 并一并推到远端
+    _git(repo, "checkout", "main")
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "记录完成后不应丢失 extra.txt",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["synced"] is True
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+    assert _git(repo, "show", f"{task_branch}:extra.txt").stdout == "unpushed local work\n"
+    assert _git(bare, "show", f"{task_branch}:extra.txt").stdout == "unpushed local work\n"
+
+
+def test_branch_mr_verify_runs_on_task_branch_not_main(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+
+    # main 分支上的 check.py 返回 0
+    (repo / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-m", "add passing check on main")
+    _git(repo, "push", "origin", "main")
+
+    # repo_path 与项目 cwd 为同一仓库
+    monkeypatch.chdir(repo)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "verify-on-branch",
+            "--summary",
+            "校验必须在任务分支上运行",
+            "--verify",
+            "python3 check.py",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    task_branch = pack_out["sync_branch"]
+
+    # 任务分支上的 check.py 返回 9 并推送至远端
+    _git(repo, "checkout", task_branch)
+    (repo / "check.py").write_text("import sys; sys.exit(9)\n", encoding="utf-8")
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-m", "make check fail on task branch")
+    _git(repo, "push", "origin", task_branch)
+    _git(repo, "checkout", "main")
+
+    # 从 main 执行 record DONE，必须切到 task_branch 后再跑 verify_cmd -> rc=9 拦截
+    code, rec_fail = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "尝试标记完成",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_fail["error"] == "verify_failed"
+    assert rec_fail["status"] == "VERIFY_FAILED"
+    assert rec_fail["verify_rc"] == 9
+    assert rec_fail["synced"] is True
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+
+def test_branch_mr_inspect_full_follows_external_result_md_pointer(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    ext_dir = tmp_path / "external"
+    ext_dir.mkdir()
+    ext_md = ext_dir / "RESULT.md"
+    ext_md.write_text("# External Result\nPointer content works.\n", encoding="utf-8")
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "ext-full",
+            "--summary",
+            "外部结果文件指针展开",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "已记录外部结果文件",
+            "--result-md",
+            str(ext_md),
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+    code, full_out, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--full",
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert "Pointer content works." in full_out

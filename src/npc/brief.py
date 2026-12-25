@@ -563,7 +563,33 @@ def _run_in_branch_mr(
             else:
                 co = _run_git(repo, "checkout", "-B", task_branch)
         else:
-            if has_remote_task:
+            if has_remote_task and _local_branch_exists(repo, task_branch):
+                local_ref = f"refs/heads/{task_branch}"
+                remote_ref = f"refs/remotes/{eff.remote}/{task_branch}"
+                local_behind = (
+                    _run_git(repo, "merge-base", "--is-ancestor", local_ref, remote_ref).returncode == 0
+                )
+                if local_behind:
+                    co = _run_git(
+                        repo, "checkout", "-B", task_branch, f"{eff.remote}/{task_branch}"
+                    )
+                else:
+                    local_ahead = (
+                        _run_git(repo, "merge-base", "--is-ancestor", remote_ref, local_ref).returncode == 0
+                    )
+                    co = _run_git(repo, "checkout", task_branch)
+                    if co.returncode == 0 and not local_ahead:
+                        rebase_proc = _run_git(
+                            repo, "pull", "--rebase", "--autostash", eff.remote, task_branch
+                        )
+                        if rebase_proc.returncode != 0:
+                            _abort_rebase_if_in_progress(repo)
+                            raise BriefError(
+                                "git_sync_failed",
+                                f"任务分支 {task_branch} 与远端分叉且 rebase 失败：{_git_err_detail(rebase_proc)}",
+                                exit_code=1,
+                            )
+            elif has_remote_task:
                 co = _run_git(
                     repo, "checkout", "-B", task_branch, f"{eff.remote}/{task_branch}"
                 )
@@ -1551,6 +1577,59 @@ def _build_callback_message(
     return "\n".join(lines)
 
 
+def _execute_verify_cmd(
+    verify_cmd: str, verify_cwd: Path, timeout: int
+) -> tuple[int, str]:
+    """以 ``shlex.split`` + ``shell=False`` 执行 ``verify_cmd``，返回 ``(rc, log_text)``。"""
+    try:
+        argv = shlex.split(verify_cmd)
+        if not argv:
+            raise ValueError("verify_cmd 为空")
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            cwd=verify_cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        verify_rc = proc.returncode
+        verify_log_text = (
+            f"$ {verify_cmd}\n"
+            f"cwd: {verify_cwd}\n"
+            f"rc: {verify_rc}\n"
+            f"\n--- stdout ---\n{proc.stdout}\n"
+            f"\n--- stderr ---\n{proc.stderr}\n"
+        )
+    except ValueError as e:
+        verify_rc = 2
+        verify_log_text = (
+            f"$ {verify_cmd}\n"
+            f"cwd: {verify_cwd}\n"
+            f"rc: {verify_rc} (invalid verify_cmd: {e})\n"
+        )
+    except OSError as e:
+        verify_rc = 127
+        verify_log_text = (
+            f"$ {verify_cmd}\n"
+            f"cwd: {verify_cwd}\n"
+            f"rc: {verify_rc} (exec error: {e})\n"
+        )
+    except subprocess.TimeoutExpired as e:
+        verify_rc = 124
+        stdout_s = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        stderr_s = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        verify_log_text = (
+            f"$ {verify_cmd}\n"
+            f"cwd: {verify_cwd}\n"
+            f"rc: {verify_rc} (timeout after {timeout}s)\n"
+            f"\n--- stdout ---\n{stdout_s}\n"
+            f"\n--- stderr ---\n{stderr_s}\n"
+        )
+    return verify_rc, verify_log_text
+
+
 def _record(args: argparse.Namespace) -> tuple[dict, int]:
     if args.run_verify and args.skip_verify_reason:
         raise BriefError(
@@ -1605,67 +1684,18 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         if val not in result_paths:
             result_paths.append(val)
 
-    # 真实校验门禁
+    # 真实校验门禁准备
     verify_rc: int | None = None
     verify_log_path: str | None = None
     verify_log_text: str | None = None
+    verify_failed = False
     verify_skipped_reason: str | None = _arg_opt(args, "skip_verify_reason")
     should_verify = bool(verify_cmd) and (
         bool(args.run_verify) or (args.status == "DONE" and not verify_skipped_reason)
     )
-    if should_verify and verify_cmd:
-        raw_cwd = meta.get("cwd")
-        verify_cwd = Path(raw_cwd) if raw_cwd and Path(raw_cwd).is_dir() else Path.cwd()
-        log_file = brief_dir / VERIFY_LOG_FILENAME
-        try:
-            argv = shlex.split(verify_cmd)
-            if not argv:
-                raise ValueError("verify_cmd 为空")
-            proc = subprocess.run(
-                argv,
-                shell=False,
-                cwd=verify_cwd,
-                capture_output=True,
-                text=True,
-                timeout=args.verify_timeout,
-                check=False,
-            )
-            verify_rc = proc.returncode
-            verify_log_text = (
-                f"$ {verify_cmd}\n"
-                f"cwd: {verify_cwd}\n"
-                f"rc: {verify_rc}\n"
-                f"\n--- stdout ---\n{proc.stdout}\n"
-                f"\n--- stderr ---\n{proc.stderr}\n"
-            )
-        except ValueError as e:
-            verify_rc = 2
-            verify_log_text = (
-                f"$ {verify_cmd}\n"
-                f"cwd: {verify_cwd}\n"
-                f"rc: {verify_rc} (invalid verify_cmd: {e})\n"
-            )
-        except OSError as e:
-            verify_rc = 127
-            verify_log_text = (
-                f"$ {verify_cmd}\n"
-                f"cwd: {verify_cwd}\n"
-                f"rc: {verify_rc} (exec error: {e})\n"
-            )
-        except subprocess.TimeoutExpired as e:
-            verify_rc = 124
-            stdout_s = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            stderr_s = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-            verify_log_text = (
-                f"$ {verify_cmd}\n"
-                f"cwd: {verify_cwd}\n"
-                f"rc: {verify_rc} (timeout after {args.verify_timeout}s)\n"
-                f"\n--- stdout ---\n{stdout_s}\n"
-                f"\n--- stderr ---\n{stderr_s}\n"
-            )
-        if branch_mr_hit is None:
-            _atomic_write_text(log_file, verify_log_text)
-        verify_log_path = str(log_file)
+    raw_cwd = meta.get("cwd")
+    verify_cwd = Path(raw_cwd) if raw_cwd and Path(raw_cwd).is_dir() else Path.cwd()
+    log_file = brief_dir / VERIFY_LOG_FILENAME
 
     now_iso = _io.now_iso()
     result_json_path = brief_dir / RESULT_JSON_FILENAME
@@ -1679,8 +1709,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     if not rel_task_dir and eff.repo_path is not None and brief_dir.is_relative_to(eff.repo_path):
         rel_task_dir = brief_dir.relative_to(eff.repo_path).as_posix()
 
-    if args.status == "DONE" and verify_rc is not None and verify_rc != 0:
-        fail_payload = {
+    def _build_fail_payload() -> dict:
+        return {
             "schema_version": SCHEMA_VERSION,
             "brief_id": brief_id,
             "slug": slug,
@@ -1697,42 +1727,28 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "verify_log": verify_log_path,
             "recorded_at": now_iso,
         }
-        fail_sync_info: dict = {
-            "synced": False,
-            "sync_mode": eff.sync_mode,
-            "sync_commit": None,
-            "sync_branch": meta.get("sync_branch"),
-            "mr_url": None,
+
+    def _build_result_payload() -> dict:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "brief_id": brief_id,
+            "slug": slug,
+            "status": args.status,
+            "summary": args.summary,
+            "host": eff.host,
+            "paths": result_paths,
+            "files": _arg_opt(args, "files"),
+            "commit": _arg_opt(args, "commit"),
+            "mr": _arg_opt(args, "mr"),
+            "verify_cmd": verify_cmd,
+            "verify_rc": verify_rc,
+            "verify_log": verify_log_path,
+            "verify_skipped_reason": verify_skipped_reason,
+            "recorded_at": now_iso,
         }
-        if eff.sync_mode == "branch-mr" and rel_task_dir:
-            task_branch = (
-                branch_mr_hit[0]
-                if branch_mr_hit is not None
-                else (meta.get("sync_branch") or f"task/{eff.host}/{brief_id}")
-            )
 
-            def _write_fail() -> None:
-                if verify_log_text is not None:
-                    _atomic_write_text(brief_dir / VERIFY_LOG_FILENAME, verify_log_text)
-                _atomic_write_json(result_json_path, fail_payload)
-                done_marker_path.unlink(missing_ok=True)
-
-            fail_sync_info = _run_in_branch_mr(
-                eff,
-                task_branch=task_branch,
-                rel_task_dir=rel_task_dir,
-                slug=slug,
-                phase="record",
-                write_fn=_write_fail,
-            )
-        elif eff.sync_mode == "rebase-push" and rel_task_dir:
-            _atomic_write_json(result_json_path, fail_payload)
-            done_marker_path.unlink(missing_ok=True)
-            fail_sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
-        else:
-            _atomic_write_json(result_json_path, fail_payload)
-            done_marker_path.unlink(missing_ok=True)
-        err_out: dict = {
+    def _build_verify_failed_output(fail_sync: dict) -> dict:
+        return {
             "ok": False,
             "error": "verify_failed",
             "message": f"verify_cmd 执行失败（rc={verify_rc}），拒绝标记 DONE",
@@ -1741,33 +1757,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "verify_rc": verify_rc,
             "verify_log": verify_log_path,
             "result_json_path": str(result_json_path),
-            **fail_sync_info,
+            **fail_sync,
         }
-        return err_out, 1
-
-    result_payload = {
-        "schema_version": SCHEMA_VERSION,
-        "brief_id": brief_id,
-        "slug": slug,
-        "status": args.status,
-        "summary": args.summary,
-        "host": eff.host,
-        "paths": result_paths,
-        "files": _arg_opt(args, "files"),
-        "commit": _arg_opt(args, "commit"),
-        "mr": _arg_opt(args, "mr"),
-        "verify_cmd": verify_cmd,
-        "verify_rc": verify_rc,
-        "verify_log": verify_log_path,
-        "verify_skipped_reason": verify_skipped_reason,
-        "recorded_at": now_iso,
-    }
-
-    def _write_record_files() -> None:
-        if branch_mr_hit is not None and verify_log_text is not None:
-            _atomic_write_text(brief_dir / VERIFY_LOG_FILENAME, verify_log_text)
-        _atomic_write_json(result_json_path, result_payload)
-        _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
 
     sync_info = {
         "synced": False,
@@ -1777,29 +1768,63 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         "mr_url": None,
     }
     sync_hint = ""
-    if eff.sync_mode == "rebase-push" and rel_task_dir:
-        _write_record_files()
-        sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
-        if eff.repo_path is not None:
-            sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
-    elif eff.sync_mode == "branch-mr" and rel_task_dir:
+
+    if eff.sync_mode == "branch-mr" and rel_task_dir:
         task_branch = (
             branch_mr_hit[0]
             if branch_mr_hit is not None
             else (meta.get("sync_branch") or f"task/{eff.host}/{brief_id}")
         )
+
+        def _write_branch_mr() -> None:
+            nonlocal verify_rc, verify_log_path, verify_log_text, verify_failed
+            if should_verify and verify_cmd:
+                verify_rc, verify_log_text = _execute_verify_cmd(
+                    verify_cmd, verify_cwd, args.verify_timeout
+                )
+                _atomic_write_text(log_file, verify_log_text)
+                verify_log_path = str(log_file)
+            if args.status == "DONE" and verify_rc is not None and verify_rc != 0:
+                verify_failed = True
+                _atomic_write_json(result_json_path, _build_fail_payload())
+                done_marker_path.unlink(missing_ok=True)
+            else:
+                _atomic_write_json(result_json_path, _build_result_payload())
+                _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
+
         sync_info = _run_in_branch_mr(
             eff,
             task_branch=task_branch,
             rel_task_dir=rel_task_dir,
             slug=slug,
             phase="record",
-            write_fn=_write_record_files,
+            write_fn=_write_branch_mr,
         )
+        if verify_failed:
+            return _build_verify_failed_output(sync_info), 1
         if eff.repo_path is not None:
             sync_hint = _sync_hint(eff.repo_path, eff.remote, task_branch)
     else:
-        _write_record_files()
+        if should_verify and verify_cmd:
+            verify_rc, verify_log_text = _execute_verify_cmd(
+                verify_cmd, verify_cwd, args.verify_timeout
+            )
+            _atomic_write_text(log_file, verify_log_text)
+            verify_log_path = str(log_file)
+        if args.status == "DONE" and verify_rc is not None and verify_rc != 0:
+            fail_payload = _build_fail_payload()
+            _atomic_write_json(result_json_path, fail_payload)
+            done_marker_path.unlink(missing_ok=True)
+            if eff.sync_mode == "rebase-push" and rel_task_dir:
+                sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
+            return _build_verify_failed_output(sync_info), 1
+
+        _atomic_write_json(result_json_path, _build_result_payload())
+        _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
+        if eff.sync_mode == "rebase-push" and rel_task_dir:
+            sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
+            if eff.repo_path is not None:
+                sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
 
     # 自动 reply_chain pop_last
     raw_chain = list(meta.get("reply_chain") or [])
@@ -1905,13 +1930,48 @@ def _inspect(args: argparse.Namespace) -> dict | str:
         done_exists = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{DONE_FILENAME}") is not None
         if args.full:
             raw_md = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{RESULT_MD_FILENAME}")
-            if raw_md is None:
-                raise BriefError(
-                    "result_md_not_found",
-                    f"未找到 RESULT.md：{git_ref}:{hit_rel_dir}/{RESULT_MD_FILENAME}",
-                    exit_code=3,
-                )
-            return raw_md
+            if raw_md is not None:
+                return raw_md
+            if result_data:
+                repo_root = eff.repo_path.resolve()
+                recorded_items = list(result_data.get("paths") or [])
+
+                def _full_rank(item: str) -> int:
+                    p_str, _ = _split_path_sha(item)
+                    name = Path(p_str).name
+                    if name == RESULT_MD_FILENAME:
+                        return 0
+                    if name.lower().endswith(".md"):
+                        return 1
+                    return 2
+
+                for item in sorted(recorded_items, key=_full_rank):
+                    p_str, explicit_sha = _split_path_sha(item)
+                    p = Path(p_str).expanduser()
+                    if p.is_absolute():
+                        p_res = p.resolve()
+                        if p_res.is_relative_to(repo_root) and p_res != repo_root:
+                            rel_cand = p_res.relative_to(repo_root).as_posix()
+                            target_ref = explicit_sha or git_ref
+                            raw_cand = _git_show_optional(eff.repo_path, target_ref, rel_cand)
+                            if raw_cand is not None:
+                                return raw_cand
+                        if p.is_file():
+                            return p.read_text(encoding="utf-8")
+                    else:
+                        rel_cand = p.as_posix().lstrip("./")
+                        if rel_cand and ".." not in rel_cand.split("/"):
+                            target_ref = explicit_sha or git_ref
+                            raw_cand = _git_show_optional(eff.repo_path, target_ref, rel_cand)
+                            if raw_cand is not None:
+                                return raw_cand
+                        if p.is_file():
+                            return p.read_text(encoding="utf-8")
+            raise BriefError(
+                "result_md_not_found",
+                f"未找到 RESULT.md：{git_ref}:{hit_rel_dir}/{RESULT_MD_FILENAME}",
+                exit_code=3,
+            )
     else:
         meta_path = brief_dir / META_FILENAME
         if not meta_path.is_file():
