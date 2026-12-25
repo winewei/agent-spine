@@ -1621,26 +1621,32 @@ def _normalize_rel_posix(raw: str) -> str | None:
     return "/".join(parts)
 
 
-def _normalize_synced_repo_paths(
-    eff: EffectiveBriefConfig, raw_paths: list[str]
-) -> list[str]:
-    """在同步模式下将位于 ``repo_path`` 内的路径转为仓内相对 POSIX 路径，便于跨 clone 解析。"""
-    if eff.sync_mode == "none" or eff.repo_path is None or not raw_paths:
-        return list(raw_paths)
-    repo_root = eff.repo_path.resolve()
-    out: list[str] = []
-    for item in raw_paths:
-        p_str, explicit_sha = _split_path_sha(item)
-        p = Path(p_str).expanduser()
-        p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
-        if p_res.is_relative_to(repo_root) and p_res != repo_root:
-            rel = p_res.relative_to(repo_root).as_posix()
-            val = f"{rel}@{explicit_sha}" if explicit_sha else rel
-        else:
-            val = item
-        if val not in out:
-            out.append(val)
-    return out
+def _normalize_synced_repo_path_entries(
+    eff: EffectiveBriefConfig, raw_entries: list[tuple[str, str | None]]
+) -> tuple[list[str], list[dict[str, str | None]]]:
+    """在同步模式下将位于 ``repo_path`` 内的路径转为仓内相对 POSIX 路径，同时保留字面文件名与显式 SHA 区分。"""
+    repo_root = (
+        eff.repo_path.resolve()
+        if eff.sync_mode != "none" and eff.repo_path is not None
+        else None
+    )
+    flat_out: list[str] = []
+    entries_out: list[dict[str, str | None]] = []
+    seen_keys: set[tuple[str, str | None]] = set()
+    for p_str, explicit_sha in raw_entries:
+        norm_p = p_str
+        if repo_root is not None:
+            p = Path(p_str).expanduser()
+            p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
+            if p_res.is_relative_to(repo_root) and p_res != repo_root:
+                norm_p = p_res.relative_to(repo_root).as_posix()
+        key = (norm_p, explicit_sha)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        entries_out.append({"path": norm_p, "sha": explicit_sha})
+        flat_out.append(f"{norm_p}@{explicit_sha}" if explicit_sha else norm_p)
+    return flat_out, entries_out
 
 
 def _build_callback_message(
@@ -1826,18 +1832,24 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     verify_cmd = meta.get("verify_cmd")
 
     result_paths: list[str] = []
+    result_path_pairs: list[tuple[str, str | None]] = []
+    seen_pairs: set[tuple[str, str | None]] = set()
     for item in (getattr(args, "paths", None) or []):
         if item:
             p_str, sha = _split_path_sha(item)
-            val = f"{p_str}@{sha}" if sha else p_str
-            if val not in result_paths:
-                result_paths.append(val)
+            pair = (p_str, sha)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                result_path_pairs.append(pair)
+                result_paths.append(f"{p_str}@{sha}" if sha else p_str)
     result_md_arg = _arg_opt(args, "result_md")
     if result_md_arg:
         p_str, sha = _split_path_sha(result_md_arg)
-        val = f"{p_str}@{sha}" if sha else p_str
-        if val not in result_paths:
-            result_paths.append(val)
+        pair = (p_str, sha)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            result_path_pairs.append(pair)
+            result_paths.append(f"{p_str}@{sha}" if sha else p_str)
 
     # 真实校验门禁准备
     verify_rc: int | None = None
@@ -1875,6 +1887,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "host": eff.host,
             "repo_path": str(eff.repo_path) if eff.repo_path else None,
             "paths": stored_result_paths,
+            "path_entries": stored_result_path_entries,
             "files": _arg_opt(args, "files"),
             "commit": _arg_opt(args, "commit"),
             "mr": _arg_opt(args, "mr"),
@@ -1894,6 +1907,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "host": eff.host,
             "repo_path": str(eff.repo_path) if eff.repo_path else None,
             "paths": stored_result_paths,
+            "path_entries": stored_result_path_entries,
             "files": _arg_opt(args, "files"),
             "commit": _arg_opt(args, "commit"),
             "mr": _arg_opt(args, "mr"),
@@ -1917,7 +1931,9 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             **fail_sync,
         }
 
-    stored_result_paths = _normalize_synced_repo_paths(eff, result_paths)
+    stored_result_paths, stored_result_path_entries = _normalize_synced_repo_path_entries(
+        eff, result_path_pairs
+    )
     sync_info = {
         "synced": False,
         "sync_mode": eff.sync_mode,
@@ -2066,19 +2082,29 @@ def _read_full_result_content(
             if isinstance(origin_repo_raw, str) and origin_repo_raw.strip()
             else None
         )
-        recorded_items = list(result_data.get("paths") or [])
+        raw_entries = result_data.get("path_entries")
+        parsed_entries: list[tuple[str, str | None]] = []
+        if isinstance(raw_entries, list) and raw_entries:
+            for entry in raw_entries:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    sha_val = entry.get("sha")
+                    parsed_entries.append(
+                        (entry["path"], sha_val if isinstance(sha_val, str) and sha_val else None)
+                    )
+        else:
+            for item in result_data.get("paths") or []:
+                if isinstance(item, str):
+                    parsed_entries.append(_split_stored_path_sha(item))
 
-        def _full_rank(item: str) -> int:
-            p_str, _ = _split_stored_path_sha(item)
-            name = Path(p_str).name
+        def _full_rank(entry: tuple[str, str | None]) -> int:
+            name = Path(entry[0]).name
             if name == RESULT_MD_FILENAME:
                 return 0
             if name.lower().endswith(".md"):
                 return 1
             return 2
 
-        for item in sorted(recorded_items, key=_full_rank):
-            p_str, explicit_sha = _split_stored_path_sha(item)
+        for p_str, explicit_sha in sorted(parsed_entries, key=_full_rank):
             p = Path(p_str).expanduser()
 
             rel_in_repo: str | None = None

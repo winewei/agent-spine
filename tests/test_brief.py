@@ -2518,3 +2518,66 @@ def test_dot_prefixed_result_paths_preserved_in_callback_and_inspect(
     )
     assert code == 0
     assert full_out == "Hidden dot result.\n"
+
+
+def test_literal_filename_with_sha_like_suffix_inspect_full(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """字面文件名形如 report.md@deadbeef 时，record 与 inspect --full 须将其保留为字面文件而非修订号。"""
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    tlog = str(tmp_path / "log")
+
+    literal_file = work / "report.md@deadbeef"
+    literal_file.write_text("Literal filename body.\n", encoding="utf-8")
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "pack",
+            "--slug",
+            "lit-sha",
+            "--summary",
+            "字面含 @hex 后缀文件名测试",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "记录字面文件名",
+            "--result-md",
+            str(literal_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, full_out, _ = _run_cli(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--full",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_out == "Literal filename body.\n"
