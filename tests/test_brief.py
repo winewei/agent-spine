@@ -2581,3 +2581,80 @@ def test_literal_filename_with_sha_like_suffix_inspect_full(
     )
     assert code == 0
     assert full_out == "Literal filename body.\n"
+
+
+def test_branch_mr_record_rebases_verify_cwd_onto_recording_clone(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """在 clone-a pack 并在 clone-b record（branch-mr）时，verify_cmd 必须在 clone-b 的任务分支内执行。"""
+    import shlex
+    import sys
+
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+
+    (repo_a / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo_a, "add", "check.py")
+    _git(repo_a, "commit", "-m", "add passing check on main")
+    _git(repo_a, "push", "origin", "main")
+    _git(repo_b, "pull", "--rebase", "origin", "main")
+
+    # 在 clone-a 目录下 pack（meta.cwd = clone_a）
+    monkeypatch.chdir(repo_a)
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "rebased-cwd",
+            "--summary",
+            "测试跨 clone verify_cwd 重映射",
+            "--verify",
+            f"{shlex.quote(sys.executable)} check.py",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    task_branch = pack_out["sync_branch"]
+
+    # 在 clone-b 的任务分支上把 check.py 改为退出码 9 并推送（clone-a 的 check.py 仍是 0）
+    _git(repo_b, "fetch", "origin", task_branch)
+    _git(repo_b, "checkout", "-B", task_branch, f"origin/{task_branch}")
+    (repo_b / "check.py").write_text("import sys; sys.exit(9)\n", encoding="utf-8")
+    _git(repo_b, "add", "check.py")
+    _git(repo_b, "commit", "-m", "failing check on task branch")
+    _git(repo_b, "push", "origin", task_branch)
+    _git(repo_b, "checkout", "main")
+
+    # clone-b 执行 record：即使 clone-a 仍可访问，verify_cmd 必须运行在 clone-b 任务分支并拦截 rc=9
+    monkeypatch.chdir(repo_b)
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "应在 clone-b 任务分支失败",
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_out["error"] == "verify_failed"
+    assert rec_out["verify_rc"] == 9

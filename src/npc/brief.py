@@ -1791,6 +1791,30 @@ def _execute_verify_cmd(
     return verify_rc, verify_log_text
 
 
+def _resolve_verify_cwd(meta: dict, eff: EffectiveBriefConfig) -> Path:
+    """解析 ``verify_cmd`` 执行目录：若 ``meta.cwd`` 位于来源同步仓内，则重映射到当前记录仓对应目录。"""
+    raw_cwd = meta.get("cwd")
+    origin_repo_raw = meta.get("repo_path")
+    if (
+        isinstance(raw_cwd, str)
+        and raw_cwd.strip()
+        and isinstance(origin_repo_raw, str)
+        and origin_repo_raw.strip()
+        and eff.repo_path is not None
+    ):
+        origin_cwd = Path(raw_cwd).expanduser().resolve()
+        origin_repo = Path(origin_repo_raw).expanduser().resolve()
+        if origin_cwd.is_relative_to(origin_repo):
+            rel_cwd = origin_cwd.relative_to(origin_repo)
+            rebased = eff.repo_path.resolve() / rel_cwd
+            if rebased.is_dir():
+                return rebased
+            return eff.repo_path.resolve()
+    if isinstance(raw_cwd, str) and raw_cwd.strip() and Path(raw_cwd).is_dir():
+        return Path(raw_cwd)
+    return Path.cwd()
+
+
 def _record(args: argparse.Namespace) -> tuple[dict, int]:
     if args.run_verify and args.skip_verify_reason:
         raise BriefError(
@@ -1860,8 +1884,6 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     should_verify = bool(verify_cmd) and (
         bool(args.run_verify) or (args.status == "DONE" and not verify_skipped_reason)
     )
-    raw_cwd = meta.get("cwd")
-    verify_cwd = Path(raw_cwd) if raw_cwd and Path(raw_cwd).is_dir() else Path.cwd()
     log_file = brief_dir / VERIFY_LOG_FILENAME
 
     now_iso = _io.now_iso()
@@ -1955,7 +1977,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
             if should_verify and verify_cmd:
                 verify_rc, verify_log_text = _execute_verify_cmd(
-                    verify_cmd, verify_cwd, args.verify_timeout
+                    verify_cmd, _resolve_verify_cwd(meta, eff), args.verify_timeout
                 )
                 _atomic_write_text(log_file, verify_log_text)
                 verify_log_path = str(log_file)
@@ -1983,7 +2005,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
         if should_verify and verify_cmd:
             verify_rc, verify_log_text = _execute_verify_cmd(
-                verify_cmd, verify_cwd, args.verify_timeout
+                verify_cmd, _resolve_verify_cwd(meta, eff), args.verify_timeout
             )
             _atomic_write_text(log_file, verify_log_text)
             verify_log_path = str(log_file)
