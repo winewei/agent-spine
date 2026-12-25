@@ -857,3 +857,262 @@ def test_config_file_isolation_respects_npc_config_home(tmp_path: Path, monkeypa
     assert out["host"] == "cfg-host"
     assert out["synced"] is True
     assert Path(out["brief_dir"]).relative_to(repo).parts[0] == "cfg-host"
+
+
+# ============================================================
+# 9. Review Findings 回归测试（5 项 Blocking + 配置优先级）
+# ============================================================
+
+
+def test_brief_rejects_arbitrary_existing_file(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    random_file = tmp_path / "notes.txt"
+    random_file.write_text("not a brief\n", encoding="utf-8")
+
+    code, err = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            str(random_file),
+            "--status",
+            "DONE",
+            "--summary",
+            "不应写入任意目录",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "invalid_brief_path"
+    assert not (tmp_path / "RESULT.json").exists()
+    assert not (tmp_path / "DONE").exists()
+
+    # 名为 BRIEF.md 但目录缺 meta.json 同样拒绝
+    lone_brief = tmp_path / "lone" / "BRIEF.md"
+    lone_brief.parent.mkdir()
+    lone_brief.write_text("# orphan\n", encoding="utf-8")
+    code2, err2 = _run_json(
+        ["brief", "inspect", "--brief", str(lone_brief)],
+        capsys=capsys,
+    )
+    assert code2 == 3
+    assert err2["error"] == "brief_not_found"
+
+
+def test_rebase_push_rejects_wrong_branch(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo = clones["host-a"]
+    _git(repo, "checkout", "-b", "feature/side")
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, err = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "wrong-branch",
+            "--summary",
+            "旁支禁止 rebase-push 到 main",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+            "--branch",
+            "main",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err["error"] == "git_sync_failed"
+    assert "feature/side" in err["message"]
+
+
+def test_rebase_push_conflict_aborts_cleanly(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+
+    # host-b 推一次 README.md 改动
+    (repo_b / "README.md").write_text("# remote change\n", encoding="utf-8")
+    _git(repo_b, "add", "README.md")
+    _git(repo_b, "commit", "-m", "remote edit")
+    _git(repo_b, "push", "origin", "main")
+
+    # host-a 在同一行做冲突提交（未推送）
+    (repo_a / "README.md").write_text("# local conflict\n", encoding="utf-8")
+    _git(repo_a, "add", "README.md")
+    _git(repo_a, "commit", "-m", "local conflict")
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, err = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "conflict-case",
+            "--summary",
+            "冲突应自动 rebase --abort",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err["error"] == "git_sync_failed"
+    assert not _brief._is_rebase_in_progress(repo_a)
+    assert _git(repo_a, "status", "--porcelain").stdout.strip() == ""
+    assert _git(repo_a, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+
+def test_branch_mr_restore_branch_failure_reported(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    real_run_git = _brief._run_git
+
+    def _fail_restore(r: Path, *args: str):
+        if args == ("checkout", "main"):
+            return subprocess.CompletedProcess(
+                ["git", "-C", str(r), *args], 1, "", "simulated restore failure"
+            )
+        return real_run_git(r, *args)
+
+    monkeypatch.setattr(_brief, "_run_git", _fail_restore)
+
+    code, err = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "restore-fail",
+            "--summary",
+            "切回原分支失败须显式报错",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err["error"] == "git_sync_failed"
+    assert "切回原分支 main 失败" in err["message"]
+
+
+def test_verify_cmd_runs_without_shell_injection(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+    marker = tmp_path / "pwned"
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "pack",
+            "--slug",
+            "no-shell",
+            "--summary",
+            "verify_cmd 必须 shell=False",
+            "--verify",
+            f"python3 -V; touch {marker}",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "record",
+            "--brief",
+            pack_out["brief_id"],
+            "--status",
+            "DONE",
+            "--summary",
+            "尝试注入",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_out["error"] == "verify_failed"
+    assert rec_out["verify_rc"] != 0
+    assert not marker.exists()
+
+
+def test_config_priority_cli_over_env_over_file(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("repo-cfg", "repo-env", "repo-cli"))
+    cfg_home = tmp_path / "npc-home"
+    cfg_dir = cfg_home / ".config" / "npc"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.toml").write_text(
+        f'[brief]\nrepo_path = "{clones["repo-cfg"]}"\nhost = "file-host"\nsync_mode = "none"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NPC_CONFIG_HOME", str(cfg_home))
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 1) 仅 config.toml
+    code, out_file = _run_json(
+        ["brief", "pack", "--slug", "prio-file", "--summary", "config.toml 生效"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_file["host"] == "file-host"
+    assert out_file["repo_path"] == str(clones["repo-cfg"].resolve())
+
+    # 2) env 覆盖 config.toml
+    monkeypatch.setenv("NPC_BRIEF_HOST", "env-host")
+    monkeypatch.setenv("NPC_BRIEF_REPO", str(clones["repo-env"]))
+    code, out_env = _run_json(
+        ["brief", "pack", "--slug", "prio-env", "--summary", "env 覆盖 file"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_env["host"] == "env-host"
+    assert out_env["repo_path"] == str(clones["repo-env"].resolve())
+
+    # 3) CLI 覆盖 env 与 config.toml
+    code, out_cli = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "prio-cli",
+            "--summary",
+            "cli 覆盖 env 和 file",
+            "--host",
+            "cli-host",
+            "--repo-path",
+            str(clones["repo-cli"]),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_cli["host"] == "cli-host"
+    assert out_cli["repo_path"] == str(clones["repo-cli"].resolve())

@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -346,10 +347,46 @@ def _sync_hint(repo: Path, remote: str, branch: str) -> str:
     return f"git -C {repo} fetch {remote} {branch} && git -C {repo} pull --rebase --autostash {remote} {branch}"
 
 
+def _ensure_on_target_branch(repo: Path, target_branch: str) -> None:
+    """校验当前检出分支严格等于 ``target_branch``，防止旁支误 rebase/推主干。"""
+    proc = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    if proc.returncode != 0:
+        raise BriefError(
+            "git_sync_failed",
+            f"无法读取当前检出分支：{_git_err_detail(proc)}",
+            exit_code=1,
+        )
+    cur = proc.stdout.strip()
+    if cur != target_branch:
+        raise BriefError(
+            "git_sync_failed",
+            f"rebase-push 要求当前检出分支为 {target_branch!r}，实际为 {cur!r}",
+            exit_code=1,
+        )
+
+
+def _is_rebase_in_progress(repo: Path) -> bool:
+    for marker in ("rebase-merge", "rebase-apply"):
+        p = _run_git(repo, "rev-parse", "--git-path", marker)
+        if p.returncode == 0 and p.stdout.strip():
+            mp = Path(p.stdout.strip())
+            if not mp.is_absolute():
+                mp = repo / mp
+            if mp.exists():
+                return True
+    return False
+
+
+def _abort_rebase_if_in_progress(repo: Path) -> None:
+    if _is_rebase_in_progress(repo):
+        _run_git(repo, "rebase", "--abort")
+
+
 def _pre_sync_rebase_push(eff: EffectiveBriefConfig) -> bool:
     """读写前强制同步：``fetch`` + ``pull --rebase --autostash``。返回远端分支是否存在。"""
     if eff.repo_path is None or eff.sync_mode != "rebase-push":
         return False
+    _ensure_on_target_branch(eff.repo_path, eff.branch)
     has_remote_branch = _fetch_remote_branch(eff.repo_path, eff.remote, eff.branch)
     if not has_remote_branch:
         return False
@@ -357,6 +394,7 @@ def _pre_sync_rebase_push(eff: EffectiveBriefConfig) -> bool:
         eff.repo_path, "pull", "--rebase", "--autostash", eff.remote, eff.branch
     )
     if pull_proc.returncode != 0:
+        _abort_rebase_if_in_progress(eff.repo_path)
         raise BriefError(
             "git_sync_failed",
             f"git pull --rebase --autostash {eff.remote} {eff.branch} 失败：{_git_err_detail(pull_proc)}",
@@ -410,21 +448,21 @@ def _post_write_rebase_push(
 ) -> dict:
     assert eff.repo_path is not None
     repo = eff.repo_path
+    _ensure_on_target_branch(repo, eff.branch)
     _stage_and_commit_only(repo, rel_task_dir, eff.host, slug, phase)
 
-    cur_branch_proc = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    cur_branch = cur_branch_proc.stdout.strip() if cur_branch_proc.returncode == 0 else ""
-    push_refspec = eff.branch if cur_branch == eff.branch else f"HEAD:refs/heads/{eff.branch}"
+    push_refspec = f"refs/heads/{eff.branch}:refs/heads/{eff.branch}"
 
     last_err = ""
     for attempt in range(2):
+        _ensure_on_target_branch(repo, eff.branch)
         has_remote_branch = _fetch_remote_branch(repo, eff.remote, eff.branch)
         if has_remote_branch:
             pull_proc = _run_git(
                 repo, "pull", "--rebase", "--autostash", eff.remote, eff.branch
             )
             if pull_proc.returncode != 0:
-                _run_git(repo, "rebase", "--abort")
+                _abort_rebase_if_in_progress(repo)
                 raise BriefError(
                     "git_sync_failed",
                     f"推送前 pull --rebase 失败：{_git_err_detail(pull_proc)}",
@@ -515,6 +553,7 @@ def _run_in_branch_mr(
         if sha_proc.returncode == 0:
             orig_sha = sha_proc.stdout.strip()
 
+    primary_exc: BaseException | None = None
     try:
         if phase == "pack":
             if has_remote_base:
@@ -566,11 +605,27 @@ def _run_in_branch_mr(
             "sync_branch": task_branch,
             "mr_url": mr_url,
         }
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
+        restore_err = ""
         if orig_branch and orig_branch != "HEAD":
-            _run_git(repo, "checkout", orig_branch)
+            rest = _run_git(repo, "checkout", orig_branch)
+            if rest.returncode != 0:
+                restore_err = f"切回原分支 {orig_branch} 失败：{_git_err_detail(rest)}"
         elif orig_sha:
-            _run_git(repo, "checkout", "--detach", orig_sha)
+            rest = _run_git(repo, "checkout", "--detach", orig_sha)
+            if rest.returncode != 0:
+                restore_err = f"切回原提交 {orig_sha} 失败：{_git_err_detail(rest)}"
+        if restore_err:
+            if primary_exc is None:
+                raise BriefError("git_sync_failed", restore_err, exit_code=1)
+            if isinstance(primary_exc, BriefError):
+                primary_exc.message = f"{primary_exc.message}；{restore_err}"
+                primary_exc.args = (primary_exc.message,)
+            else:
+                primary_exc.add_note(restore_err)
 
 
 # ============================================================
@@ -663,9 +718,28 @@ def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
 
     p = Path(raw).expanduser()
     if p.is_file():
-        return p.parent.resolve()
-    if p.is_dir() and ((p / META_FILENAME).is_file() or (p / BRIEF_FILENAME).is_file()):
-        return p.resolve()
+        if p.name not in (BRIEF_FILENAME, META_FILENAME):
+            raise BriefError(
+                "invalid_brief_path",
+                f"--brief 文件路径仅允许 {BRIEF_FILENAME} 或 {META_FILENAME}：{raw}",
+                exit_code=2,
+            )
+        parent = p.parent.resolve()
+        if not (parent / META_FILENAME).is_file():
+            raise BriefError(
+                "brief_not_found",
+                f"任务目录缺少 {META_FILENAME}：{parent}",
+                exit_code=3,
+            )
+        return parent
+    if p.is_dir():
+        if (p / META_FILENAME).is_file():
+            return p.resolve()
+        raise BriefError(
+            "brief_not_found",
+            f"任务目录缺少 {META_FILENAME}：{p}",
+            exit_code=3,
+        )
 
     # 若包含路径分隔符或看似显式路径但不存在，则直接报 not found（防误当 task_id）
     if os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith((".", "~")):
@@ -1414,9 +1488,12 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         verify_cwd = Path(raw_cwd) if raw_cwd and Path(raw_cwd).is_dir() else Path.cwd()
         log_file = brief_dir / VERIFY_LOG_FILENAME
         try:
+            argv = shlex.split(verify_cmd)
+            if not argv:
+                raise ValueError("verify_cmd 为空")
             proc = subprocess.run(
-                verify_cmd,
-                shell=True,
+                argv,
+                shell=False,
                 cwd=verify_cwd,
                 capture_output=True,
                 text=True,
@@ -1430,6 +1507,20 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                 f"rc: {verify_rc}\n"
                 f"\n--- stdout ---\n{proc.stdout}\n"
                 f"\n--- stderr ---\n{proc.stderr}\n"
+            )
+        except ValueError as e:
+            verify_rc = 2
+            verify_log_text = (
+                f"$ {verify_cmd}\n"
+                f"cwd: {verify_cwd}\n"
+                f"rc: {verify_rc} (invalid verify_cmd: {e})\n"
+            )
+        except OSError as e:
+            verify_rc = 127
+            verify_log_text = (
+                f"$ {verify_cmd}\n"
+                f"cwd: {verify_cwd}\n"
+                f"rc: {verify_rc} (exec error: {e})\n"
             )
         except subprocess.TimeoutExpired as e:
             verify_rc = 124
