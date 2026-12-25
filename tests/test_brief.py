@@ -2418,7 +2418,10 @@ def test_branch_mr_inspect_full_resolves_committed_result_across_clones(
     assert code == 0
     assert "RESULT.md" in rec_out["paths"]
 
-    # 删除 clone-a 路径（模拟完全不同主机看不到 clone-a 绝对路径），仅在 clone-b 上 inspect --full
+    # 即使检视进程当前工作目录存在同名无关 RESULT.md，inspect --full 仍须返回仓内已提交内容
+    unrelated_cwd_result = work / "RESULT.md"
+    unrelated_cwd_result.write_text("UNRELATED CWD FILE\n", encoding="utf-8")
+
     code, full_out, _ = _run_cli(
         [
             "brief",
@@ -2435,3 +2438,83 @@ def test_branch_mr_inspect_full_resolves_committed_result_across_clones(
     )
     assert code == 0
     assert full_out == "Cross-clone result body.\n"
+
+
+def test_dot_prefixed_result_paths_preserved_in_callback_and_inspect(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """隐藏文件/目录（如 .result.md / .reports/RESULT.md）在 callback 与跨 clone inspect --full 中须保留前导点。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    dot_res = repo_a / ".result.md"
+    dot_res.write_text("Hidden dot result.\n", encoding="utf-8")
+    _git(repo_a, "add", ".result.md")
+    _git(repo_a, "commit", "-m", "commit hidden result")
+    _git(repo_a, "push", "origin", "main")
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "dot-res",
+            "--summary",
+            "测试前导点结果路径",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "记录隐藏结果文件",
+            "--result-md",
+            str(dot_res),
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert ".result.md" in rec_out["paths"]
+    assert f".result.md@{rec_out['sync_commit']}" in rec_out["callback_message"]
+
+    code, full_out, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--full",
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_out == "Hidden dot result.\n"

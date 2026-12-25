@@ -1601,6 +1601,26 @@ def _pack(args: argparse.Namespace) -> dict:
 # ============================================================
 
 
+def _split_stored_path_sha(raw: str) -> tuple[str, str | None]:
+    """纯词法拆分已持久化指针中的 ``path@SHA``，不按当前工作目录解析。"""
+    m = _SHA_SUFFIX_RE.match(raw)
+    if m:
+        return m.group(1), m.group(2)
+    return raw, None
+
+
+def _normalize_rel_posix(raw: str) -> str | None:
+    """规范化相对 POSIX 路径，保留隐藏文件/目录前导点（如 ``.result.md``），拒绝 ``..``。"""
+    s = raw.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.rstrip("/")
+    parts = [seg for seg in s.split("/") if seg and seg != "."]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+
 def _normalize_synced_repo_paths(
     eff: EffectiveBriefConfig, raw_paths: list[str]
 ) -> list[str]:
@@ -1651,9 +1671,11 @@ def _build_callback_message(
                 if item_path.is_absolute() and item_path.is_relative_to(repo_path):
                     display_paths.append(f"{item_path.relative_to(repo_path).as_posix()}@{sync_commit}")
                     continue
-                if not item_path.is_absolute() and ".." not in item_path.parts:
-                    display_paths.append(f"{item_path.as_posix().lstrip('./')}@{sync_commit}")
-                    continue
+                if not item_path.is_absolute():
+                    rel_disp = _normalize_rel_posix(item)
+                    if rel_disp:
+                        display_paths.append(f"{rel_disp}@{sync_commit}")
+                        continue
             display_paths.append(item)
         lines.append(f"paths: {', '.join(display_paths)}")
     if mr:
@@ -2047,7 +2069,7 @@ def _read_full_result_content(
         recorded_items = list(result_data.get("paths") or [])
 
         def _full_rank(item: str) -> int:
-            p_str, _ = _split_path_sha(item)
+            p_str, _ = _split_stored_path_sha(item)
             name = Path(p_str).name
             if name == RESULT_MD_FILENAME:
                 return 0
@@ -2056,14 +2078,12 @@ def _read_full_result_content(
             return 2
 
         for item in sorted(recorded_items, key=_full_rank):
-            p_str, explicit_sha = _split_path_sha(item)
+            p_str, explicit_sha = _split_stored_path_sha(item)
             p = Path(p_str).expanduser()
 
             rel_in_repo: str | None = None
             if not p.is_absolute():
-                cand_rel = p.as_posix().lstrip("./")
-                if cand_rel and ".." not in cand_rel.split("/"):
-                    rel_in_repo = cand_rel
+                rel_in_repo = _normalize_rel_posix(p_str)
             else:
                 p_res = p.resolve()
                 if repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
@@ -2081,7 +2101,7 @@ def _read_full_result_content(
                     raw_cand = _git_show_optional(eff.repo_path, explicit_sha, rel_in_repo)
                     if raw_cand is not None:
                         return raw_cand
-                if p.exists():
+                if p.is_absolute() and p.exists():
                     p_abs = p.resolve()
                     search_dir = p_abs if p_abs.is_dir() else p_abs.parent
                     top_proc = _run_git(search_dir, "rev-parse", "--show-toplevel")
@@ -2102,8 +2122,9 @@ def _read_full_result_content(
                 repo_file = eff.repo_path / rel_in_repo
                 if repo_file.is_file():
                     return repo_file.read_text(encoding="utf-8")
-            if p.is_file():
-                return p.read_text(encoding="utf-8")
+            if p.is_absolute() or eff.repo_path is None:
+                if p.is_file():
+                    return p.read_text(encoding="utf-8")
 
     missing_loc = (
         f"{git_ref}:{hit_rel_dir}/{RESULT_MD_FILENAME}"
