@@ -864,13 +864,7 @@ def _find_branch_mr_meta(
                 return None
             return br, ref, target_rel_dir, meta
 
-        # 优先检查本地匹配分支与远端匹配分支，避免不必要 fetch
-        for br in local_branches:
-            if _branch_rank(br)[0] <= 1 and br not in checked_refs:
-                checked_refs.add(br)
-                hit = _try_ref(br, br)
-                if hit is not None:
-                    return hit
+        # 优先检查远端匹配分支（避免命中本地陈旧分支遗漏对端更新），再回退本地匹配分支
         for br in remote_branches:
             if _branch_rank(br)[0] <= 1:
                 if _fetch_remote_branch(repo, eff.remote, br):
@@ -881,7 +875,7 @@ def _find_branch_mr_meta(
                         if hit is not None:
                             return hit
         for br in local_branches:
-            if br not in checked_refs:
+            if _branch_rank(br)[0] <= 1 and br not in checked_refs:
                 checked_refs.add(br)
                 hit = _try_ref(br, br)
                 if hit is not None:
@@ -894,6 +888,12 @@ def _find_branch_mr_meta(
                     hit = _try_ref(br, ref)
                     if hit is not None:
                         return hit
+        for br in local_branches:
+            if br not in checked_refs:
+                checked_refs.add(br)
+                hit = _try_ref(br, br)
+                if hit is not None:
+                    return hit
         return None
 
     task_id = _validate_bare_task_id(raw)
