@@ -466,16 +466,18 @@ def _post_write_rebase_push(
             return has_remote
         rem_proc = _run_git(repo, "rev-parse", f"refs/remotes/{eff.remote}/{eff.branch}")
         rem_sha = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
-        if rem_sha and rem_sha != verified_base_sha:
-            if rollback_commit:
-                _run_git(repo, "reset", "--mixed", verified_base_sha)
-            if done_marker_path is not None:
-                done_marker_path.unlink(missing_ok=True)
-            raise BriefError(
-                "verify_base_changed",
-                f"校验后远端 {eff.remote}/{eff.branch} 基线已变更为 {rem_sha[:8]}（已校验基线 {verified_base_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 record",
-                exit_code=1,
-            )
+        if rem_sha:
+            anc = _run_git(repo, "merge-base", "--is-ancestor", rem_sha, verified_base_sha)
+            if anc.returncode != 0:
+                if rollback_commit:
+                    _run_git(repo, "reset", "--mixed", verified_base_sha)
+                if done_marker_path is not None:
+                    done_marker_path.unlink(missing_ok=True)
+                raise BriefError(
+                    "verify_base_changed",
+                    f"校验后远端 {eff.remote}/{eff.branch} 已推进至未参与校验的提交 {rem_sha[:8]}（已校验 HEAD {verified_base_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 record",
+                    exit_code=1,
+                )
         return has_remote
 
     if verified_base_sha:

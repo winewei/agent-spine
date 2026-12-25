@@ -3128,3 +3128,89 @@ def test_rebase_push_rejects_done_when_remote_changes_during_verify(
     assert code == 1
     assert rec_out["error"] == "verify_base_changed"
     assert not (Path(pack_out["brief_dir"]) / "DONE").exists()
+
+
+def test_rebase_push_allows_unpushed_local_commits_when_remote_unchanged(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """rebase-push 下若本地已有未推送实现提交且远端未推进，校验通过后应正常发布 DONE 并一并推送。"""
+    import shlex
+    import sys
+
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+
+    (repo_a / "check.py").write_text("import sys; sys.exit(9)\n", encoding="utf-8")
+    _git(repo_a, "add", "check.py")
+    _git(repo_a, "commit", "-m", "initial failing check")
+    _git(repo_a, "push", "origin", "main")
+
+    monkeypatch.chdir(repo_a)
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "local-impl",
+            "--summary",
+            "本地提交实现后直接 record 应成功发布",
+            "--verify",
+            f"{shlex.quote(sys.executable)} check.py",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    # 在本地提交修复（尚未 push 到 origin/main），此时 origin/main 仍是本地 HEAD 的祖先
+    (repo_a / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo_a, "add", "check.py")
+    _git(repo_a, "commit", "-m", "fix check locally without pushing")
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "本地实现提交已校验通过",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["status"] == "DONE"
+    assert rec_out["synced"] is True
+
+    # clone-b inspect 应看到 DONE 且同步拉到已修复的 check.py
+    code, insp_b = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_b["status"] == "DONE"
+    assert "sys.exit(0)" in (repo_b / "check.py").read_text(encoding="utf-8")
