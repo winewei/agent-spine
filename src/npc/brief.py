@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -1815,6 +1816,40 @@ def _resolve_verify_cwd(meta: dict, eff: EffectiveBriefConfig) -> Path:
     return Path.cwd()
 
 
+def _execute_verify_for_record(
+    verify_cmd: str,
+    meta: dict,
+    eff: EffectiveBriefConfig,
+    timeout: int,
+) -> tuple[int, str]:
+    """执行 ``record`` 校验：若校验目录位于同步仓内，则在干净临时 worktree（``HEAD``）中执行，
+    防止未提交的本地改动参与认证即将发布的修订。
+    """
+    verify_cwd = _resolve_verify_cwd(meta, eff)
+    if (
+        eff.sync_mode != "none"
+        and eff.repo_path is not None
+        and verify_cwd.resolve().is_relative_to(eff.repo_path.resolve())
+    ):
+        repo_root = eff.repo_path.resolve()
+        rel_cwd = verify_cwd.resolve().relative_to(repo_root)
+        tmp_wt = Path(tempfile.mkdtemp(prefix="npc-brief-verify-"))
+        try:
+            add_proc = _run_git(repo_root, "worktree", "add", "--detach", str(tmp_wt), "HEAD")
+            if add_proc.returncode != 0:
+                raise BriefError(
+                    "git_sync_failed",
+                    f"创建干净校验 worktree 失败：{_git_err_detail(add_proc)}",
+                    exit_code=1,
+                )
+            clean_cwd = (tmp_wt / rel_cwd) if (tmp_wt / rel_cwd).is_dir() else tmp_wt
+            return _execute_verify_cmd(verify_cmd, clean_cwd, timeout)
+        finally:
+            _run_git(repo_root, "worktree", "remove", "--force", str(tmp_wt))
+            shutil.rmtree(tmp_wt, ignore_errors=True)
+    return _execute_verify_cmd(verify_cmd, verify_cwd, timeout)
+
+
 def _record(args: argparse.Namespace) -> tuple[dict, int]:
     if args.run_verify and args.skip_verify_reason:
         raise BriefError(
@@ -1991,8 +2026,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                     )
             _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
             if should_verify and verify_cmd:
-                verify_rc, verify_log_text = _execute_verify_cmd(
-                    verify_cmd, _resolve_verify_cwd(meta, eff), args.verify_timeout
+                verify_rc, verify_log_text = _execute_verify_for_record(
+                    verify_cmd, meta, eff, args.verify_timeout
                 )
                 _atomic_write_text(log_file, verify_log_text)
                 verify_log_path = str(log_file)
@@ -2019,8 +2054,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     else:
         _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
         if should_verify and verify_cmd:
-            verify_rc, verify_log_text = _execute_verify_cmd(
-                verify_cmd, _resolve_verify_cwd(meta, eff), args.verify_timeout
+            verify_rc, verify_log_text = _execute_verify_for_record(
+                verify_cmd, meta, eff, args.verify_timeout
             )
             _atomic_write_text(log_file, verify_log_text)
             verify_log_path = str(log_file)

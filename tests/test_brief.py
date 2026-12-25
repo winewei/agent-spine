@@ -2760,3 +2760,72 @@ def test_branch_mr_record_reloads_updated_meta_after_sync(
     )
     assert code == 0
     assert skip_out["callback_target"] == "new-lead"
+
+
+def test_branch_mr_verify_ignores_uncommitted_repo_edits(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """当 repo_path 同时是工程目录时，未提交的本地修改不得让 verify_cmd 伪造通过。"""
+    import shlex
+    import sys
+
+    _, clones = _init_bare_and_clones(tmp_path, ("proj",))
+    repo = clones["proj"]
+
+    # main 上提交一个退出 9 的 check.py
+    check_py = repo / "check.py"
+    check_py.write_text("import sys; sys.exit(9)\n", encoding="utf-8")
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-m", "add failing check")
+    _git(repo, "push", "origin", "main")
+
+    monkeypatch.chdir(repo)
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "dirty-verify",
+            "--summary",
+            "未提交修改不得污染验证",
+            "--verify",
+            f"{shlex.quote(sys.executable)} check.py",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    # 在工作区做未提交修改让 check.py 返回 0（已提交的 HEAD 仍是退出 9）
+    check_py.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "未提交修改不应通过验证",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_out["error"] == "verify_failed"
+    assert rec_out["verify_rc"] == 9
+    # 且用户的未提交修改仍完好保留
+    assert "sys.exit(0)" in check_py.read_text(encoding="utf-8")
