@@ -2264,6 +2264,158 @@ exit code:
         _cmd_path="telemetry estimate-tokens",
     )
 
+    # ===== brief =====
+    p_brief = sub.add_parser("brief", help="无状态轻量文件指针协议（pack / record / inspect）")
+    sub_brief = p_brief.add_subparsers(dest="brief_cmd", required=True)
+
+    p_brief_pack = sub_brief.add_parser(
+        "pack",
+        help="生成任务目录与轻量指针信封（多形态 --path 免拷贝直传）",
+        formatter_class=_EPILOG_FMT,
+        epilog="""\
+无状态、脱离 openspec / STATE_JSON 的任务打包命令。
+未配置 [brief] 时默认为本地模式（sync_mode=none），落 <task_log_dir>/briefs/<task_id>/，零 git 调用。
+
+stdout:
+  {"ok": true, "brief_id", "slug", "trace", "role", "summary", "host",
+   "storage_mode", "repo_path", "brief_dir", "meta_json_path", "brief_path",
+   "brief_sha256", "paths", "cross_host", "hop", "reply_chain",
+   "experience_injected", "spawn_message", "spawn_bytes",
+   "synced", "sync_mode", "sync_commit", "sync_branch", "mr_url"}
+
+exit code:
+  0  成功（摘要 >250 字仅附 warning，不报错）
+  1  Git 同步失败
+  2  参数/配置/跨主机路径校验错误
+  3  --body-file 不存在
+""",
+    )
+    p_brief_pack.add_argument("--slug", required=True, help="短标识（^[A-Za-z0-9._-]{1,64}$）")
+    p_brief_pack.add_argument("--summary", default=None, help="约 100 字任务摘要（>250 字仅告警）")
+    p_brief_pack.add_argument("--goal", default=None, help="--summary 别名")
+    p_brief_pack.add_argument(
+        "--path",
+        "--ref",
+        "--shared-ref",
+        dest="paths",
+        action="append",
+        default=[],
+        help="附加文件或 path@SHA 指针（可重复，免拷贝直传）",
+    )
+    p_brief_pack.add_argument("--body-file", default=None, help="待落盘的任务正文文件")
+    p_brief_pack.add_argument("--stdin", action="store_true", help="从 stdin 读取任务正文落盘")
+    p_brief_pack.add_argument("--body", default=None, help="内联任务正文（落盘至 BRIEF.md）")
+    p_brief_pack.add_argument("--verify", default=None, help="客观验证命令（record DONE 时复跑）")
+    p_brief_pack.add_argument(
+        "--role",
+        choices=["implement", "review", "triage"],
+        default="implement",
+        help="任务角色（review 物理禁用经验召回）",
+    )
+    p_brief_pack.add_argument("--from", dest="from_key", default=None, help="发送方标识")
+    p_brief_pack.add_argument("--to", dest="to_key", default=None, help="接收方标识")
+    p_brief_pack.add_argument("--hop", type=int, default=1, help="转发跳数（1..3，默认 1）")
+    p_brief_pack.add_argument("--reply-chain", default=None, help="逗号分隔的回调栈")
+    p_brief_pack.add_argument("--trace", default=None, help="追踪标识（默认 YYYYMMDD-<to|slug>-<slug>）")
+    p_brief_pack.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
+    p_brief_pack.add_argument("--host", default=None, help="覆盖 [brief].host")
+    p_brief_pack.add_argument("--layout", default=None, help="覆盖 [brief].layout")
+    p_brief_pack.add_argument(
+        "--sync-mode",
+        choices=["none", "rebase-push", "branch-mr"],
+        default=None,
+        help="覆盖 [brief].sync_mode",
+    )
+    p_brief_pack.add_argument("--remote", default=None, help="覆盖 [brief].remote")
+    p_brief_pack.add_argument("--branch", default=None, help="覆盖 [brief].branch")
+    p_brief_pack.add_argument("--mesh-file", default=None, help="覆盖 [brief].mesh_file")
+    p_brief_pack.add_argument("--config", default=None, help="显式 TOML 配置路径")
+    p_brief_pack.set_defaults(
+        handler=_make_handler("brief", "cli_pack"), _cmd_path="brief pack"
+    )
+
+    p_brief_record = sub_brief.add_parser(
+        "record",
+        help="复跑校验、原子落盘 RESULT.json/DONE 并生成 [CALLBACK] 指针回执",
+        formatter_class=_EPILOG_FMT,
+        epilog="""\
+当 meta.json 含 verify_cmd 且 status=DONE（未给 --skip-verify-reason）或显式 --run-verify 时，
+真实执行校验命令并写入 verify.log；校验失败时拒绝标记 DONE 并退出 1。
+
+exit code:
+  0  成功
+  1  verify_cmd 失败或 Git 同步失败
+  2  参数/配置错误
+  3  未找到对应 brief / meta.json
+""",
+    )
+    p_brief_record.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径")
+    p_brief_record.add_argument(
+        "--status",
+        required=True,
+        choices=["DONE", "NEED_HUMAN", "BLOCKED", "FAILED"],
+        help="结单状态",
+    )
+    p_brief_record.add_argument("--summary", required=True, help="约 100 字结果摘要（>250 字仅告警）")
+    p_brief_record.add_argument(
+        "--path",
+        dest="paths",
+        action="append",
+        default=[],
+        help="附加结果文件路径（可重复）",
+    )
+    p_brief_record.add_argument("--result-md", default=None, help="RESULT.md 兼容参数（合并入 paths）")
+    p_brief_record.add_argument("--files", default=None, help="改动文件清单摘要")
+    p_brief_record.add_argument("--commit", default=None, help="关联 commit SHA")
+    p_brief_record.add_argument("--mr", default=None, help="关联 MR/PR 链接")
+    p_brief_record.add_argument("--run-verify", action="store_true", help="强制执行 meta.json 中的 verify_cmd")
+    p_brief_record.add_argument("--skip-verify-reason", default=None, help="跳过 verify_cmd 的原因（与 --run-verify 互斥）")
+    p_brief_record.add_argument("--verify-timeout", type=int, default=300, help="verify_cmd 超时秒数")
+    p_brief_record.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
+    p_brief_record.add_argument("--host", default=None, help="覆盖 [brief].host")
+    p_brief_record.add_argument(
+        "--sync-mode",
+        choices=["none", "rebase-push", "branch-mr"],
+        default=None,
+        help="覆盖 [brief].sync_mode",
+    )
+    p_brief_record.add_argument("--remote", default=None, help="覆盖 [brief].remote")
+    p_brief_record.add_argument("--branch", default=None, help="覆盖 [brief].branch")
+    p_brief_record.add_argument("--config", default=None, help="显式 TOML 配置路径")
+    p_brief_record.set_defaults(
+        handler=_make_handler("brief", "cli_record"), _cmd_path="brief record"
+    )
+
+    p_brief_inspect = sub_brief.add_parser(
+        "inspect",
+        help="检视任务摘要或展开 RESULT.md 原文",
+        formatter_class=_EPILOG_FMT,
+        epilog="""\
+默认输出紧凑单行 JSON 摘要；传 --full 时输出 RESULT.md 原文。
+
+exit code:
+  0  成功
+  1  Git 同步失败或 JSON 损坏
+  2  参数/配置错误
+  3  未找到对应 brief 或 --full 时缺 RESULT.md
+""",
+    )
+    p_brief_inspect.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径")
+    p_brief_inspect.add_argument("--full", action="store_true", help="输出 RESULT.md 原文")
+    p_brief_inspect.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
+    p_brief_inspect.add_argument(
+        "--sync-mode",
+        choices=["none", "rebase-push", "branch-mr"],
+        default=None,
+        help="覆盖 [brief].sync_mode",
+    )
+    p_brief_inspect.add_argument("--remote", default=None, help="覆盖 [brief].remote")
+    p_brief_inspect.add_argument("--branch", default=None, help="覆盖 [brief].branch")
+    p_brief_inspect.add_argument("--config", default=None, help="显式 TOML 配置路径")
+    p_brief_inspect.set_defaults(
+        handler=_make_handler("brief", "cli_inspect"), _cmd_path="brief inspect"
+    )
+
     return parser
 
 

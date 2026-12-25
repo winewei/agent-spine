@@ -65,6 +65,7 @@ TOML 示例：
 
 from __future__ import annotations
 
+import os
 import string
 import tomllib
 from dataclasses import dataclass, field
@@ -72,6 +73,7 @@ from pathlib import Path
 
 
 CONFIG_FILENAME = "config.toml"
+CONFIG_HOME_ENV = "NPC_CONFIG_HOME"
 SUPPORTED_ENGINES = ("codex", "claude")
 # 内置 provider 名（向后兼容旧 backend 枚举）；完整合法值 = 内置 + [providers.*] 自定义
 SUPPORTED_CODER_BACKENDS = ("claude", "mimo", "codex")
@@ -222,6 +224,77 @@ SUPPORTED_WRITE_GATES: tuple[str, ...] = ("verified", "any")
 DEFAULT_EXPERIENCE_ENV_FILE = "~/.openviking/npc-client.env"
 DEFAULT_EXPERIENCE_ROOT_ENV_FILE = "~/.openviking/root.env"
 
+DEFAULT_BRIEF_LOCAL_LAYOUT = "{task_id}"
+DEFAULT_BRIEF_REPO_LAYOUT = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"
+SUPPORTED_BRIEF_SYNC_MODES: tuple[str, ...] = ("none", "rebase-push", "branch-mr")
+SUPPORTED_BRIEF_LAYOUT_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"host", "yyyy", "mm", "yyyy_mm", "yyyy_mm_dd", "proj_key", "task_id"}
+)
+_BRIEF_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"repo_path", "host", "layout", "sync_mode", "remote", "branch", "mesh_file"}
+)
+
+
+def validate_brief_layout(layout: str, source: str = "brief.layout") -> str:
+    """校验 ``[brief].layout`` 模板：相对路径、无 ``..``、仅允许白名单占位符且含 ``{task_id}``。"""
+    if not isinstance(layout, str) or not layout:
+        raise ConfigError(f"brief.layout 必须是非空字符串（{source}）")
+    if layout.startswith(("/", "\\")) or Path(layout).is_absolute():
+        raise ConfigError(f"brief.layout 必须是相对路径：{layout!r}（{source}）")
+    # 拒绝 Windows 盘符形式 (e.g. C:/...)
+    if len(layout) >= 2 and layout[1] == ":" and layout[0].isalpha():
+        raise ConfigError(f"brief.layout 必须是相对路径：{layout!r}（{source}）")
+    parts = layout.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        raise ConfigError(f"brief.layout 不得包含 '..' 路径穿越段：{layout!r}（{source}）")
+    try:
+        parsed = list(string.Formatter().parse(layout))
+    except ValueError as e:
+        raise ConfigError(f"brief.layout 模板语法错误：{e}（{source}）") from e
+    fields: list[str] = []
+    for _, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if conversion or format_spec:
+            raise ConfigError(
+                f"brief.layout 不支持占位符格式修饰：{{{field_name}}}（{source}）"
+            )
+        if field_name not in SUPPORTED_BRIEF_LAYOUT_PLACEHOLDERS:
+            raise ConfigError(
+                f"brief.layout 含不支持的占位符 {{{field_name}}}"
+                f"（合法占位符 = {', '.join(sorted(SUPPORTED_BRIEF_LAYOUT_PLACEHOLDERS))}；{source}）"
+            )
+        fields.append(field_name)
+    if "task_id" not in fields:
+        raise ConfigError(f"brief.layout 必须包含 {{task_id}} 占位符（{source}）")
+    return layout
+
+
+@dataclass(frozen=True)
+class BriefConfig:
+    """``npc brief`` 无状态文件指针协议配置（开源默认零外部依赖）。"""
+
+    repo_path: str | None = None
+    host: str | None = None
+    layout: str | None = None
+    sync_mode: str = "none"
+    remote: str = "origin"
+    branch: str = "main"
+    mesh_file: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.sync_mode not in SUPPORTED_BRIEF_SYNC_MODES:
+            raise ConfigError(
+                f"brief.sync_mode 不支持：{self.sync_mode!r}"
+                f"（合法值 = {'/'.join(SUPPORTED_BRIEF_SYNC_MODES)}）"
+            )
+        if not isinstance(self.remote, str) or not self.remote or self.remote.startswith("-"):
+            raise ConfigError(f"brief.remote 非法：{self.remote!r}")
+        if not isinstance(self.branch, str) or not self.branch or self.branch.startswith("-"):
+            raise ConfigError(f"brief.branch 非法：{self.branch!r}")
+        if self.layout is not None:
+            validate_brief_layout(self.layout, source="BriefConfig")
+
 
 @dataclass(frozen=True)
 class ExperienceConfig:
@@ -275,6 +348,7 @@ class Config:
     integrate: IntegrateConfig = field(default_factory=IntegrateConfig)
     host: HostConfig = field(default_factory=HostConfig)
     experience: ExperienceConfig = field(default_factory=ExperienceConfig)
+    brief: BriefConfig = field(default_factory=BriefConfig)
     providers: tuple[ProviderConfig, ...] = BUILTIN_PROVIDERS
     source: str = "<default>"
 
@@ -286,9 +360,17 @@ class Config:
         return None
 
 
+def default_config_home() -> Path:
+    """返回默认配置宿主 home：优先读取 ``NPC_CONFIG_HOME`` 环境变量，回退 ``Path.home()``。"""
+    raw = os.environ.get(CONFIG_HOME_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home()
+
+
 def candidate_config_paths(repo_root: Path, home: Path | None = None) -> list[Path]:
     """按优先级返回配置文件候选路径（不做存在性检查）。"""
-    h = home or Path.home()
+    h = home or default_config_home()
     return [
         repo_root / ".npc" / CONFIG_FILENAME,
         h / ".config" / "npc" / CONFIG_FILENAME,
@@ -442,6 +524,7 @@ def _build(data: dict, source: str) -> Config:
         raise ConfigError(f"[host] 节必须是 table（{source}）")
 
     experience = _build_experience(data.get("experience"), source)
+    brief = _build_brief(data.get("brief"), source)
 
     return Config(
         providers=providers,
@@ -473,7 +556,49 @@ def _build(data: dict, source: str) -> Config:
             session_dir=_session_dir_template(host_raw.get("session_dir"), source),
         ),
         experience=experience,
+        brief=brief,
         source=source,
+    )
+
+
+def _build_brief(raw: object, source: str) -> BriefConfig:
+    """解析 ``[brief]`` 段；缺省时返回开源默认（``sync_mode = "none"``）。"""
+    if raw is None:
+        return BriefConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError(f"[brief] 节必须是 table（{source}）")
+
+    unknown = sorted(set(raw.keys()) - _BRIEF_ALLOWED_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"[brief] 含未知字段：{', '.join(unknown)}"
+            f"（合法字段 = {', '.join(sorted(_BRIEF_ALLOWED_KEYS))}；{source}）"
+        )
+
+    defaults = BriefConfig()
+
+    def _req_nonempty_str(key: str, default: str) -> str:
+        if key not in raw or raw[key] is None:
+            return default
+        val = raw[key]
+        if not isinstance(val, str):
+            raise ConfigError(f"brief.{key} 必须是字符串（{source}）")
+        if not val:
+            raise ConfigError(f"brief.{key} 不能为空字符串（{source}）")
+        return val
+
+    layout = _opt_str(raw.get("layout"), "brief.layout", source)
+    if layout is not None:
+        validate_brief_layout(layout, source=source)
+
+    return BriefConfig(
+        repo_path=_opt_str(raw.get("repo_path"), "brief.repo_path", source),
+        host=_opt_str(raw.get("host"), "brief.host", source),
+        layout=layout,
+        sync_mode=_req_nonempty_str("sync_mode", defaults.sync_mode),
+        remote=_req_nonempty_str("remote", defaults.remote),
+        branch=_req_nonempty_str("branch", defaults.branch),
+        mesh_file=_opt_str(raw.get("mesh_file"), "brief.mesh_file", source),
     )
 
 

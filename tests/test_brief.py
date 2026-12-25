@@ -1,0 +1,859 @@
+"""npc brief 全面测试：零硬编码守护、零配置本地模式、rebase-push、branch-mr、跨主机 mesh 与校验门禁。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from npc import brief as _brief, cli as _cli, config as _config
+
+
+def _run_cli(
+    argv: list[str],
+    *,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, str, str]:
+    try:
+        _cli.main(argv)
+        code = 0
+    except SystemExit as exc:
+        code = int(exc.code) if isinstance(exc.code, int) else 1
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _run_json(
+    argv: list[str],
+    *,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, dict]:
+    code, out, _ = _run_cli(argv, capsys=capsys)
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    assert len(lines) == 1, f"expected single-line JSON, got: {out!r}"
+    return code, json.loads(lines[0])
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_bare_and_clones(tmp_path: Path, names: tuple[str, ...] = ("host-a", "host-b")) -> tuple[Path, dict[str, Path]]:
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True, text=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True, text=True)
+    _git(seed, "config", "user.email", "seed@test.local")
+    _git(seed, "config", "user.name", "Seed")
+    _git(seed, "checkout", "-B", "main")
+    (seed / "README.md").write_text("# tasks\n", encoding="utf-8")
+    _git(seed, "add", "README.md")
+    _git(seed, "commit", "-m", "initial")
+    _git(seed, "push", "-u", "origin", "main")
+
+    clones: dict[str, Path] = {}
+    for name in names:
+        c = tmp_path / name
+        subprocess.run(["git", "clone", "-b", "main", str(bare), str(c)], check=True, capture_output=True, text=True)
+        _git(c, "config", "user.email", f"{name}@test.local")
+        _git(c, "config", "user.name", name)
+        clones[name] = c
+    return bare, clones
+
+
+# ============================================================
+# 1. 静态零硬编码守护测试
+# ============================================================
+
+
+def test_src_npc_no_personal_hardcoded_literals():
+    src_dir = Path(__file__).resolve().parent.parent / "src" / "npc"
+    forbidden = (
+        "/Users/" + "alpha",
+        "agent-" + "tasks",
+        "mbp-" + "m3",
+        "mac-" + "mini",
+        ".t3/" + "thread-mesh.json",
+    )
+    for target in (src_dir / "brief.py", src_dir / "config.py", src_dir / "cli.py"):
+        text = target.read_text(encoding="utf-8")
+        for needle in forbidden:
+            assert needle not in text, f"发现禁止的个人硬编码 {needle!r} 于 {target}"
+
+
+# ============================================================
+# 2. 开源零配置默认（sync_mode="none"，非 git、非 openspec、零 git 调用）
+# ============================================================
+
+
+def test_zero_config_local_mode_no_git_calls(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "plain-dir"
+    work.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    called_cmds: list[object] = []
+    real_run = subprocess.run
+
+    def _spy(cmd, *args, **kwargs):
+        called_cmds.append(cmd)
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            raise AssertionError(f"sync_mode=none 不应调用 git: {cmd}")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _spy)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "plain-task",
+            "--summary",
+            "在无 openspec、非 git 目录下零配置打包",
+            "--body",
+            "# Detailed Body\nhello\n",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert pack_out["ok"] is True
+    assert pack_out["storage_mode"] == "local"
+    assert pack_out["sync_mode"] == "none"
+    assert pack_out["synced"] is False
+    expected_root = fake_home / "task_log" / str(work.resolve()).replace("/", "-") / "briefs"
+    assert Path(pack_out["brief_dir"]).is_relative_to(expected_root)
+    assert (Path(pack_out["brief_dir"]) / "meta.json").is_file()
+    assert (Path(pack_out["brief_dir"]) / "BRIEF.md").is_file()
+    assert called_cmds == []
+
+    code, insp = _run_json(["brief", "inspect", "--brief", pack_out["brief_id"]], capsys=capsys)
+    assert code == 0
+    assert insp["status"] == "PENDING"
+    assert insp["done"] is False
+    assert called_cmds == []
+
+
+def test_task_log_dir_global_override(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "work"
+    work.mkdir()
+    custom_log = tmp_path / "custom-log"
+    monkeypatch.chdir(work)
+
+    code, out = _run_json(
+        [
+            "--task-log-dir",
+            str(custom_log),
+            "brief",
+            "pack",
+            "--slug",
+            "override-dir",
+            "--goal",
+            "验证全局 --task-log-dir 覆盖",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert Path(out["brief_dir"]).is_relative_to(custom_log.resolve() / "briefs")
+
+
+# ============================================================
+# 3. 多形态 --path 免拷贝直传 + 长摘要仅告警不报错
+# ============================================================
+
+
+def test_multi_path_zero_copy_and_long_summary_warning(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    existing = tmp_path / "existing-spec.md"
+    existing.write_text("do not copy me into BRIEF.md\n", encoding="utf-8")
+    existing_ref = tmp_path / "other.md"
+    existing_ref.write_text("second file\n", encoding="utf-8")
+
+    long_summary = "长摘要测试-" + ("非常重要" * 80)  # 远超 250 字符 & 320B
+    assert len(long_summary) > 250
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "zero-copy",
+            "--summary",
+            long_summary,
+            "--path",
+            str(existing),
+            "--ref",
+            str(existing_ref),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert pack_out["ok"] is True
+    assert pack_out["warning"] == "summary_long_prefer_file"
+    assert pack_out["spawn_bytes"] > 320
+    assert str(existing.resolve()) in pack_out["paths"]
+    assert str(existing_ref.resolve()) in pack_out["paths"]
+    # 无 --body 且无 repo_path 时不拷贝已有文件也不强写 BRIEF.md
+    assert pack_out["brief_path"] is None
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "record",
+            "--brief",
+            pack_out["brief_id"],
+            "--status",
+            "DONE",
+            "--summary",
+            long_summary,
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["warning"] == "summary_long_prefer_file"
+    assert rec_out["spawn_bytes"] > 220
+
+
+# ============================================================
+# 4. rebase-push 双主机端到端（含脏文件隔离）
+# ============================================================
+
+
+def test_rebase_push_two_hosts_end_to_end(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+
+    work = tmp_path / "proj"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 在 host-a 制造无关脏改动、暂存改动与未跟踪文件，确保 commit --only 不夹带
+    (repo_a / "README.md").write_text("# dirty tracked\n", encoding="utf-8")
+    (repo_a / "unrelated-staged.txt").write_text("staged\n", encoding="utf-8")
+    _git(repo_a, "add", "unrelated-staged.txt")
+    (repo_a / "untracked.tmp").write_text("leave me alone\n", encoding="utf-8")
+
+    # host-a pack
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "cross-sync",
+            "--summary",
+            "host-a 发起跨机任务",
+            "--body",
+            "# Task\nDo cross-host work.\n",
+            "--from",
+            "lead-a",
+            "--to",
+            "worker-b",
+            "--reply-chain",
+            "root-inbox,lead-a",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert pack_out["synced"] is True
+    assert pack_out["sync_mode"] == "rebase-push"
+    assert pack_out["sync_commit"]
+    assert pack_out["sync_branch"] == "main"
+    assert f"@{pack_out['sync_commit']}" in pack_out["spawn_message"]
+    assert "pull --rebase --autostash" in pack_out["spawn_message"]
+    brief_id = pack_out["brief_id"]
+    rel_dir = Path(pack_out["brief_dir"]).relative_to(repo_a)
+    assert rel_dir.parts[0] == "host-a"
+
+    # 无关脏文件未被提交进远端
+    committed_files = _git(repo_a, "show", "--name-only", "--format=", "HEAD").stdout.splitlines()
+    assert all(f.startswith("host-a/") for f in committed_files)
+    assert "unrelated-staged.txt" not in committed_files
+    assert "README.md" not in committed_files
+    assert (repo_a / "untracked.tmp").is_file()
+
+    # host-b 无需预先手拉，inspect 触发 pre-read fetch+rebase 并跨主机桶定位 host-a 的任务
+    code, insp_b = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            brief_id,
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_b["status"] == "PENDING"
+    assert insp_b["origin_host"] == "host-a"
+    assert (repo_b / rel_dir / "BRIEF.md").is_file()
+
+    # host-b 写入 RESULT.md 并 record
+    result_md = repo_b / rel_dir / "RESULT.md"
+    result_md.write_text("# Result\nCompleted on host-b.\n", encoding="utf-8")
+    code, rec_b = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            brief_id,
+            "--status",
+            "DONE",
+            "--summary",
+            "host-b 执行完成",
+            "--path",
+            str(result_md),
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_b["synced"] is True
+    assert rec_b["sync_commit"]
+    assert rec_b["callback_target"] == "lead-a"
+    assert rec_b["remaining_reply_chain"] == ["root-inbox"]
+    assert "[CALLBACK]" in rec_b["callback_message"]
+    assert f"@{rec_b['sync_commit']}" in rec_b["callback_message"]
+
+    # host-a inspect 拉取 host-b 回执
+    code, insp_a = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            brief_id,
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_a["status"] == "DONE"
+    assert insp_a["done"] is True
+    assert insp_a["host"] == "host-b"
+    assert insp_a["origin_host"] == "host-a"
+
+    # --full 输出 RESULT.md 原文
+    code, full_out, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            brief_id,
+            "--full",
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert "Completed on host-b." in full_out
+
+
+# ============================================================
+# 5. branch-mr 模式与 MR/PR URL 推导
+# ============================================================
+
+
+@pytest.mark.parametrize(
+    ("remote_url", "branch", "expected"),
+    [
+        (
+            "git@github.com:org/repo.git",
+            "task/node-a/123",
+            "https://github.com/org/repo/pull/new/task/node-a/123",
+        ),
+        (
+            "https://github.com/org/repo.git",
+            "task/node-a/123",
+            "https://github.com/org/repo/pull/new/task/node-a/123",
+        ),
+        (
+            "git@gitlab.example.com:group/sub/repo.git",
+            "task/node-a/123",
+            "https://gitlab.example.com/group/sub/repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=task%2Fnode-a%2F123",
+        ),
+        (
+            "https://gitlab.example.com/group/repo",
+            "task/node-a/123",
+            "https://gitlab.example.com/group/repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=task%2Fnode-a%2F123",
+        ),
+        (
+            "ssh://git@gitlab.internal:2222/team/tasks.git",
+            "task/node-a/123",
+            "https://gitlab.internal/team/tasks/-/merge_requests/new?merge_request%5Bsource_branch%5D=task%2Fnode-a%2F123",
+        ),
+        ("/tmp/some/bare.git", "task/node-a/123", None),
+        ("file:///tmp/some/bare.git", "task/node-a/123", None),
+    ],
+)
+def test_derive_mr_url(remote_url: str, branch: str, expected: str | None):
+    assert _brief.derive_mr_url(remote_url, branch) == expected
+
+
+def test_branch_mr_mode_end_to_end(tmp_path: Path, monkeypatch, capsys):
+    bare, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    main_before = _git(bare, "rev-parse", "main").stdout.strip()
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "mr-flow",
+            "--summary",
+            "走独立分支推送",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert pack_out["synced"] is True
+    assert pack_out["sync_mode"] == "branch-mr"
+    task_branch = f"task/node-a/{pack_out['brief_id']}"
+    assert pack_out["sync_branch"] == task_branch
+    assert pack_out["mr_url"] is None  # 本地 bare 路径
+
+    # 工作树已切回 main，远端 main 未被修改，任务分支已推至远端
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+    assert _git(bare, "rev-parse", "main").stdout.strip() == main_before
+    assert _git(bare, "show-ref", "--verify", f"refs/heads/{task_branch}").returncode == 0
+
+    # record 复用任务分支提交结果并切回 main
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["brief_id"],
+            "--status",
+            "DONE",
+            "--summary",
+            "MR 分支已更新结果",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["synced"] is True
+    assert rec_out["sync_branch"] == task_branch
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+    # inspect 在 main 上可无副作用读取任务分支上的 DONE 结果
+    code, insp_out = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            pack_out["brief_id"],
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["status"] == "DONE"
+    assert insp_out["done"] is True
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+
+# ============================================================
+# 6. 可选 T3 mesh 跨主机校验
+# ============================================================
+
+
+def test_cross_host_mesh_with_sync_none_shared_git_path(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("shared",))
+    shared_repo = clones["shared"]
+    doc = shared_repo / "plan.md"
+    doc.write_text("# Shared Plan\n", encoding="utf-8")
+    _git(shared_repo, "add", "plan.md")
+    _git(shared_repo, "commit", "-m", "add plan")
+    # 尚未 push，应拒绝
+    mesh = tmp_path / "mesh.json"
+    mesh.write_text(
+        json.dumps(
+            {
+                "environmentId": "env-a",
+                "threads": {
+                    "remote-worker": {"threadId": "t-123", "environmentId": "env-b"},
+                    "local-worker": {"threadId": "t-456", "environmentId": "env-a"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, err = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "mesh-unpushed",
+            "--summary",
+            "跨机但共享文档未推送",
+            "--to",
+            "remote-worker",
+            "--mesh-file",
+            str(mesh),
+            "--path",
+            str(doc),
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "cross_host_path_not_synced"
+
+    # 推送后通过，自动附 @SHA 和 sync hint
+    _git(shared_repo, "push", "origin", "main")
+    sha = _git(shared_repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    code, ok_out = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "mesh-pushed",
+            "--summary",
+            "跨机且共享文档已推送",
+            "--to",
+            "remote-worker",
+            "--mesh-file",
+            str(mesh),
+            "--path",
+            str(doc),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert ok_out["cross_host"] is True
+    assert ok_out["target_thread_id"] == "t-123"
+    assert any(p.endswith(f"@{sha}") for p in ok_out["paths"])
+    assert "pull --rebase --autostash" in ok_out["spawn_message"]
+
+
+def test_cross_host_mesh_with_rebase_push_auto_syncs(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo = clones["host-a"]
+    mesh = tmp_path / "mesh.json"
+    mesh.write_text(
+        json.dumps(
+            {
+                "environmentId": "env-a",
+                "threads": {"remote-worker": {"threadId": "t-9", "environmentId": "env-b"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "mesh-repo",
+            "--summary",
+            "跨机自动同步分布式仓",
+            "--to",
+            "remote-worker",
+            "--mesh-file",
+            str(mesh),
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out["cross_host"] is True
+    assert out["synced"] is True
+    assert f"@{out['sync_commit']}" in out["spawn_message"]
+    assert "pull --rebase --autostash" in out["spawn_message"]
+
+
+# ============================================================
+# 7. review 物理经验隔离 vs implement 软召回
+# ============================================================
+
+
+def test_role_review_isolated_and_implement_soft_recall(tmp_path: Path, monkeypatch, capsys):
+    from npc import experience as _experience
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    cfg_file = tmp_path / "cfg.toml"
+    cfg_file.write_text("[experience]\nenabled = true\n", encoding="utf-8")
+
+    recall_calls: list[str] = []
+
+    def _fake_from_config(exp_cfg, repo_root):
+        return object()
+
+    def _fake_recall(client, exp_cfg, *, phase, query, exclude_uris=()):
+        recall_calls.append(query)
+        return _experience.RecallResult(
+            entries=({"uri": "viking://exp/1", "score": 0.9, "text": "keep it simple", "detail": "full"},),
+            tokens=10,
+            query=query,
+        )
+
+    monkeypatch.setattr(_experience, "from_config", _fake_from_config)
+    monkeypatch.setattr(_experience, "recall", _fake_recall)
+
+    # review 物理跳过
+    code, rev = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "rev-task",
+            "--summary",
+            "独立评审任务",
+            "--role",
+            "review",
+            "--config",
+            str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rev["experience_injected"] == 0
+    assert rev["experience_skipped"] == "review-role-isolated"
+    assert recall_calls == []
+
+    # implement 软召回并落盘 implement.experience.md
+    code, impl = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "impl-task",
+            "--summary",
+            "实施任务",
+            "--role",
+            "implement",
+            "--config",
+            str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert impl["experience_injected"] == 1
+    assert len(recall_calls) == 1
+    exp_md = Path(impl["brief_dir"]) / "implement.experience.md"
+    assert exp_md.is_file()
+    assert str(exp_md) in impl["paths"]
+
+
+# ============================================================
+# 8. verify_cmd 真实门禁、skip-verify-reason、路径穿越拦截
+# ============================================================
+
+
+def test_record_verify_gate_blocks_fake_done_and_skip_allows(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "pack",
+            "--slug",
+            "verify-fail",
+            "--summary",
+            "失败校验应拦截 DONE",
+            "--verify",
+            "python3 -c 'import sys; sys.exit(7)'",
+            "--from",
+            "lead",
+            "--reply-chain",
+            "inbox,lead",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, rec_fail = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "record",
+            "--brief",
+            pack_out["brief_id"],
+            "--status",
+            "DONE",
+            "--summary",
+            "试图假完成",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_fail["ok"] is False
+    assert rec_fail["error"] == "verify_failed"
+    assert rec_fail["verify_rc"] == 7
+    assert not (Path(pack_out["brief_dir"]) / "DONE").exists()
+    saved = json.loads((Path(pack_out["brief_dir"]) / "RESULT.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "VERIFY_FAILED"
+    assert Path(rec_fail["verify_log"]).is_file()
+
+    # --skip-verify-reason 显式跳过并放行
+    code, rec_skip = _run_json(
+        [
+            "--task-log-dir",
+            str(log_dir),
+            "brief",
+            "record",
+            "--brief",
+            pack_out["brief_id"],
+            "--status",
+            "DONE",
+            "--summary",
+            "人工确认跳过校验",
+            "--skip-verify-reason",
+            "env unavailable",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_skip["verify_skipped_reason"] == "env unavailable"
+    assert rec_skip["callback_target"] == "lead"
+    assert rec_skip["remaining_reply_chain"] == ["inbox"]
+    assert (Path(pack_out["brief_dir"]) / "DONE").is_file()
+
+
+def test_invalid_sync_config_and_path_traversal_rejected(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # sync_mode != none 但未配置 repo_path -> exit 2
+    code, err = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "no-repo",
+            "--summary",
+            "missing repo",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "invalid_sync_config"
+
+    # 路径穿越 task_id 拦截
+    code, err2 = _run_json(
+        ["brief", "inspect", "--brief", "../etc/passwd"],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err2["error"] == "invalid_brief_id"
+
+    code, err3 = _run_json(
+        ["brief", "inspect", "--brief", "missing-task-id"],
+        capsys=capsys,
+    )
+    assert code == 3
+    assert err3["error"] == "brief_not_found"
+
+
+def test_config_file_isolation_respects_npc_config_home(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("repo-tasks",))
+    repo = clones["repo-tasks"]
+    cfg_home = tmp_path / "npc-home"
+    cfg_dir = cfg_home / ".config" / "npc"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.toml").write_text(
+        f'[brief]\nrepo_path = "{repo}"\nhost = "cfg-host"\nsync_mode = "rebase-push"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NPC_CONFIG_HOME", str(cfg_home))
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, out = _run_json(
+        ["brief", "pack", "--slug", "from-cfg", "--summary", "从配置文件读取 brief"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out["host"] == "cfg-host"
+    assert out["synced"] is True
+    assert Path(out["brief_dir"]).relative_to(repo).parts[0] == "cfg-host"

@@ -1,0 +1,1763 @@
+"""npc brief：完全可配置、无硬编码、无状态的轻量文件指针协议。
+
+提供三个无状态子命令（不依赖 openspec / STATE_JSON / 守护进程 / 第三方库）：
+
+- ``npc brief pack``：生成任务目录与指针信封（多形态 ``--path`` 零拷贝直传 + 按需落盘 ``BRIEF.md``）。
+- ``npc brief record``：按需真实复跑 ``verify_cmd``、原子落盘 ``RESULT.json`` / ``DONE``、
+  执行可选 Git 同步并自动计算 ``reply_chain`` 的 ``pop_last`` 回执。
+- ``npc brief inspect``：默认输出单行 JSON 摘要；``--full`` 输出 ``RESULT.md`` 原文。
+
+开源默认（未配置 ``[brief]``）下 ``sync_mode = "none"``，纯本地读写 ``~/task_log/<proj_key>/briefs/<task_id>/``，
+零 git 调用、零外部依赖。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from . import _io, config as _config, paths as _paths
+
+
+META_FILENAME = "meta.json"
+BRIEF_FILENAME = "BRIEF.md"
+RESULT_JSON_FILENAME = "RESULT.json"
+RESULT_MD_FILENAME = "RESULT.md"
+DONE_FILENAME = "DONE"
+VERIFY_LOG_FILENAME = "verify.log"
+SCHEMA_VERSION = 1
+
+SUMMARY_WARN_CHARS = 250
+
+SUPPORTED_ROLES = ("implement", "review", "triage")
+SUPPORTED_STATUSES = ("DONE", "NEED_HUMAN", "BLOCKED", "FAILED")
+
+ENV_REPO = "NPC_BRIEF_REPO"
+ENV_HOST = "NPC_BRIEF_HOST"
+ENV_LAYOUT = "NPC_BRIEF_LAYOUT"
+ENV_SYNC_MODE = "NPC_BRIEF_SYNC_MODE"
+ENV_REMOTE = "NPC_BRIEF_REMOTE"
+ENV_BRANCH = "NPC_BRIEF_BRANCH"
+ENV_MESH_FILE = "NPC_BRIEF_MESH_FILE"
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HOST_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
+_SHA_SUFFIX_RE = re.compile(r"^(.+)@([0-9a-fA-F]{7,40})$")
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?([^:/]+):(.+)$")
+
+
+class BriefError(Exception):
+    """可控业务/配置/同步错误，带稳定错误码与退出码。"""
+
+    def __init__(self, code: str, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.exit_code = exit_code
+
+
+@dataclass(frozen=True)
+class EffectiveBriefConfig:
+    """运行期合并后的 ``brief`` 生效配置（CLI > env > config.toml > 开源默认）。"""
+
+    repo_path: Path | None
+    host: str
+    layout: str
+    sync_mode: str
+    remote: str
+    branch: str
+    mesh_file: Path | None
+    storage_root: Path
+    storage_mode: str  # "repo" | "local"
+    local_briefs_root: Path
+    proj_root: Path
+    proj_key: str
+    loaded_config: _config.Config
+
+
+# ============================================================
+# 基础工具
+# ============================================================
+
+
+def _normalize_host(raw: str | None) -> str:
+    """归一化短主机名：小写、去域名后缀、仅保留 ``[a-z0-9._-]``。"""
+    candidate = (raw or "").strip() or socket.gethostname()
+    short = candidate.split(".", 1)[0].lower()
+    cleaned = _HOST_CLEAN_RE.sub("-", short).strip("._-")
+    return cleaned or "host"
+
+
+def _sanitize_token(raw: str | None, fallback: str = "local") -> str:
+    text = (raw or "").strip().lower()
+    if not text:
+        return fallback
+    cleaned = _HOST_CLEAN_RE.sub("-", text).strip("._-")
+    return cleaned or fallback
+
+
+def _validate_slug(slug: str) -> str:
+    if not slug or slug in (".", "..") or not _SLUG_RE.match(slug):
+        raise BriefError(
+            "invalid_slug",
+            f"--slug 非法：{slug!r}（需匹配 ^[A-Za-z0-9._-]{{1,64}}$ 且不得为 '.' 或 '..'）",
+            exit_code=2,
+        )
+    return slug
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        Path(tmp_name).replace(path)
+    except Exception:
+        try:
+            Path(tmp_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    _atomic_write_text(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _detect_proj_root_no_git(start: Path | None = None) -> tuple[Path, str]:
+    """纯文件系统向上查找 ``.git`` 标记（不派生任何 git 子进程）。"""
+    cur = (start or Path.cwd()).resolve()
+    root = cur
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".git").exists():
+            root = candidate
+            break
+    return root, _paths.proj_key_for(root)
+
+
+def _env_opt(name: str) -> str | None:
+    val = os.environ.get(name)
+    if val is None:
+        return None
+    stripped = val.strip()
+    return stripped or None
+
+
+def _arg_opt(args: argparse.Namespace, name: str) -> str | None:
+    val = getattr(args, name, None)
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s or None
+
+
+def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
+    """按 CLI > env > config.toml > 开源默认 解析 ``brief`` 生效配置。"""
+    proj_root, proj_key = _detect_proj_root_no_git(Path.cwd())
+
+    config_override_raw = _arg_opt(args, "config")
+    config_override = Path(config_override_raw).expanduser() if config_override_raw else None
+    try:
+        loaded = _config.load_config(proj_root, override_path=config_override)
+    except _config.ConfigError as e:
+        raise BriefError("invalid_config", str(e), exit_code=2) from e
+    bcfg = loaded.brief
+
+    def _pick(cli_attr: str, env_name: str, cfg_val: str | None) -> str | None:
+        return _arg_opt(args, cli_attr) or _env_opt(env_name) or (cfg_val or None)
+
+    repo_raw = _pick("repo_path", ENV_REPO, bcfg.repo_path)
+    repo_path = Path(repo_raw).expanduser().resolve() if repo_raw else None
+
+    host = _normalize_host(_pick("host", ENV_HOST, bcfg.host))
+
+    layout_raw = _pick("layout", ENV_LAYOUT, bcfg.layout)
+    if layout_raw is not None:
+        try:
+            layout = _config.validate_brief_layout(layout_raw, source="runtime")
+        except _config.ConfigError as e:
+            raise BriefError("invalid_config", str(e), exit_code=2) from e
+    else:
+        layout = (
+            _config.DEFAULT_BRIEF_REPO_LAYOUT
+            if repo_path is not None
+            else _config.DEFAULT_BRIEF_LOCAL_LAYOUT
+        )
+
+    sync_mode = _pick("sync_mode", ENV_SYNC_MODE, bcfg.sync_mode) or "none"
+    if sync_mode not in _config.SUPPORTED_BRIEF_SYNC_MODES:
+        raise BriefError(
+            "invalid_sync_config",
+            f"不支持的 sync_mode：{sync_mode!r}"
+            f"（合法值 = {'/'.join(_config.SUPPORTED_BRIEF_SYNC_MODES)}）",
+            exit_code=2,
+        )
+
+    remote = _pick("remote", ENV_REMOTE, bcfg.remote) or "origin"
+    branch = _pick("branch", ENV_BRANCH, bcfg.branch) or "main"
+    if remote.startswith("-") or branch.startswith("-"):
+        raise BriefError(
+            "invalid_sync_config",
+            f"remote/branch 不得以 '-' 开头：remote={remote!r}, branch={branch!r}",
+            exit_code=2,
+        )
+
+    mesh_raw = _pick("mesh_file", ENV_MESH_FILE, bcfg.mesh_file)
+    mesh_file = Path(mesh_raw).expanduser().resolve() if mesh_raw else None
+
+    explicit_task_log = _arg_opt(args, "task_log_dir")
+    if explicit_task_log:
+        local_briefs_root = (Path(explicit_task_log).expanduser().resolve() / "briefs")
+    else:
+        local_briefs_root = (_paths.task_log_dir_for(proj_root) / "briefs").resolve()
+
+    if repo_path is not None:
+        storage_root = repo_path
+        storage_mode = "repo"
+    else:
+        storage_root = local_briefs_root
+        storage_mode = "local"
+
+    if sync_mode != "none":
+        if repo_path is None:
+            raise BriefError(
+                "invalid_sync_config",
+                f"sync_mode={sync_mode!r} 需要配置 repo_path（--repo-path / {ENV_REPO} / [brief].repo_path）",
+                exit_code=2,
+            )
+        if not repo_path.is_dir():
+            raise BriefError(
+                "invalid_sync_config",
+                f"repo_path 不存在或不是目录：{repo_path}",
+                exit_code=2,
+            )
+        chk = _run_git(repo_path, "rev-parse", "--is-inside-work-tree")
+        if chk.returncode != 0 or chk.stdout.strip() != "true":
+            raise BriefError(
+                "invalid_sync_config",
+                f"repo_path 不是有效的 git 工作树：{repo_path}",
+                exit_code=2,
+            )
+
+    return EffectiveBriefConfig(
+        repo_path=repo_path,
+        host=host,
+        layout=layout,
+        sync_mode=sync_mode,
+        remote=remote,
+        branch=branch,
+        mesh_file=mesh_file,
+        storage_root=storage_root,
+        storage_mode=storage_mode,
+        local_briefs_root=local_briefs_root,
+        proj_root=proj_root,
+        proj_key=proj_key,
+        loaded_config=loaded,
+    )
+
+
+# ============================================================
+# Git 同步引擎
+# ============================================================
+
+
+def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _git_err_detail(proc: subprocess.CompletedProcess[str]) -> str:
+    return (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+
+
+def _is_missing_remote_ref_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return (
+        "couldn't find remote ref" in low
+        or "no such ref was fetched" in low
+        or "does not appear to be a git repository" not in low
+        and "fatal: invalid refspec" in low
+    )
+
+
+def _remote_exists(repo: Path, remote: str) -> bool:
+    return _run_git(repo, "remote", "get-url", remote).returncode == 0
+
+
+def _remote_ref_exists(repo: Path, remote: str, branch: str) -> bool:
+    proc = _run_git(repo, "ls-remote", "--exit-code", "--heads", remote, branch)
+    return proc.returncode == 0
+
+
+def _local_branch_exists(repo: Path, branch: str) -> bool:
+    return _run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+
+
+def _fetch_remote_branch(repo: Path, remote: str, branch: str) -> bool:
+    """拉取远端分支；返回远端分支是否存在。若远端本身不可用则抛 BriefError。"""
+    proc = _run_git(repo, "fetch", remote, branch)
+    if proc.returncode == 0:
+        return True
+    if _remote_exists(repo, remote) and _is_missing_remote_ref_error(proc.stderr):
+        return False
+    raise BriefError(
+        "git_sync_failed",
+        f"git fetch {remote} {branch} 失败：{_git_err_detail(proc)}",
+        exit_code=1,
+    )
+
+
+def _sync_hint(repo: Path, remote: str, branch: str) -> str:
+    return f"git -C {repo} fetch {remote} {branch} && git -C {repo} pull --rebase --autostash {remote} {branch}"
+
+
+def _pre_sync_rebase_push(eff: EffectiveBriefConfig) -> bool:
+    """读写前强制同步：``fetch`` + ``pull --rebase --autostash``。返回远端分支是否存在。"""
+    if eff.repo_path is None or eff.sync_mode != "rebase-push":
+        return False
+    has_remote_branch = _fetch_remote_branch(eff.repo_path, eff.remote, eff.branch)
+    if not has_remote_branch:
+        return False
+    pull_proc = _run_git(
+        eff.repo_path, "pull", "--rebase", "--autostash", eff.remote, eff.branch
+    )
+    if pull_proc.returncode != 0:
+        raise BriefError(
+            "git_sync_failed",
+            f"git pull --rebase --autostash {eff.remote} {eff.branch} 失败：{_git_err_detail(pull_proc)}",
+            exit_code=1,
+        )
+    return True
+
+
+def _stage_and_commit_only(
+    repo: Path, rel_task_dir: str, host: str, slug: str, phase: str
+) -> None:
+    add_proc = _run_git(repo, "add", "--", rel_task_dir)
+    if add_proc.returncode != 0:
+        raise BriefError(
+            "git_sync_failed",
+            f"git add -- {rel_task_dir} 失败：{_git_err_detail(add_proc)}",
+            exit_code=1,
+        )
+    diff_proc = _run_git(repo, "diff", "--cached", "--quiet", "--", rel_task_dir)
+    if diff_proc.returncode == 0:
+        return
+    if diff_proc.returncode != 1:
+        raise BriefError(
+            "git_sync_failed",
+            f"git diff --cached 失败：{_git_err_detail(diff_proc)}",
+            exit_code=1,
+        )
+    msg = f"task({host}): {slug} [{phase}]"
+    commit_proc = _run_git(repo, "commit", "--only", "-m", msg, "--", rel_task_dir)
+    if commit_proc.returncode != 0:
+        raise BriefError(
+            "git_sync_failed",
+            f"git commit --only 失败：{_git_err_detail(commit_proc)}",
+            exit_code=1,
+        )
+
+
+def _short_head(repo: Path) -> str:
+    proc = _run_git(repo, "rev-parse", "--short", "HEAD")
+    if proc.returncode != 0:
+        raise BriefError(
+            "git_sync_failed",
+            f"git rev-parse --short HEAD 失败：{_git_err_detail(proc)}",
+            exit_code=1,
+        )
+    return proc.stdout.strip()
+
+
+def _post_write_rebase_push(
+    eff: EffectiveBriefConfig, rel_task_dir: str, slug: str, phase: str
+) -> dict:
+    assert eff.repo_path is not None
+    repo = eff.repo_path
+    _stage_and_commit_only(repo, rel_task_dir, eff.host, slug, phase)
+
+    cur_branch_proc = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    cur_branch = cur_branch_proc.stdout.strip() if cur_branch_proc.returncode == 0 else ""
+    push_refspec = eff.branch if cur_branch == eff.branch else f"HEAD:refs/heads/{eff.branch}"
+
+    last_err = ""
+    for attempt in range(2):
+        has_remote_branch = _fetch_remote_branch(repo, eff.remote, eff.branch)
+        if has_remote_branch:
+            pull_proc = _run_git(
+                repo, "pull", "--rebase", "--autostash", eff.remote, eff.branch
+            )
+            if pull_proc.returncode != 0:
+                _run_git(repo, "rebase", "--abort")
+                raise BriefError(
+                    "git_sync_failed",
+                    f"推送前 pull --rebase 失败：{_git_err_detail(pull_proc)}",
+                    exit_code=1,
+                )
+        push_proc = _run_git(repo, "push", eff.remote, push_refspec)
+        if push_proc.returncode == 0:
+            sha = _short_head(repo)
+            return {
+                "synced": True,
+                "sync_mode": "rebase-push",
+                "sync_commit": sha,
+                "sync_branch": eff.branch,
+                "mr_url": None,
+            }
+        last_err = _git_err_detail(push_proc)
+        if attempt == 0:
+            continue
+
+    raise BriefError(
+        "git_sync_failed",
+        f"git push {eff.remote} {push_refspec} 失败（已重试）：{last_err}",
+        exit_code=1,
+    )
+
+
+def derive_mr_url(remote_url: str, task_branch: str) -> str | None:
+    """从 Git remote URL 推导 GitHub PR / GitLab MR 创建链接；本地 bare 路径返回 ``None``。"""
+    raw = (remote_url or "").strip()
+    if not raw or raw.startswith(("file://", "/", "./", "../")):
+        return None
+
+    host = ""
+    path = ""
+    if "://" in raw:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme in ("file", ""):
+            return None
+        host = (parsed.hostname or "").strip()
+        path = parsed.path.strip("/")
+    else:
+        m = _SCP_REMOTE_RE.match(raw)
+        if not m:
+            return None
+        host = m.group(1).strip()
+        path = m.group(2).strip("/")
+
+    if not host or not path:
+        return None
+    if path.endswith(".git"):
+        path = path[:-4]
+    path = path.strip("/")
+    if not path:
+        return None
+
+    if host.lower() == "github.com":
+        quoted_branch = urllib.parse.quote(task_branch, safe="/")
+        return f"https://github.com/{path}/pull/new/{quoted_branch}"
+
+    encoded_branch = urllib.parse.quote(task_branch, safe="")
+    return f"https://{host}/{path}/-/merge_requests/new?merge_request%5Bsource_branch%5D={encoded_branch}"
+
+
+def _run_in_branch_mr(
+    eff: EffectiveBriefConfig,
+    *,
+    task_branch: str,
+    rel_task_dir: str,
+    slug: str,
+    phase: str,
+    write_fn: Callable[[], None],
+) -> dict:
+    assert eff.repo_path is not None
+    repo = eff.repo_path
+
+    has_remote_base = _fetch_remote_branch(repo, eff.remote, eff.branch)
+    has_remote_task = False
+    if phase == "record":
+        has_remote_task = _remote_ref_exists(repo, eff.remote, task_branch)
+        if has_remote_task:
+            _fetch_remote_branch(repo, eff.remote, task_branch)
+
+    orig_branch_proc = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    orig_branch = orig_branch_proc.stdout.strip() if orig_branch_proc.returncode == 0 else ""
+    orig_sha = ""
+    if orig_branch in ("", "HEAD"):
+        sha_proc = _run_git(repo, "rev-parse", "HEAD")
+        if sha_proc.returncode == 0:
+            orig_sha = sha_proc.stdout.strip()
+
+    try:
+        if phase == "pack":
+            if has_remote_base:
+                co = _run_git(
+                    repo, "checkout", "-B", task_branch, f"{eff.remote}/{eff.branch}"
+                )
+            else:
+                co = _run_git(repo, "checkout", "-B", task_branch)
+        else:
+            if has_remote_task:
+                co = _run_git(
+                    repo, "checkout", "-B", task_branch, f"{eff.remote}/{task_branch}"
+                )
+            elif _local_branch_exists(repo, task_branch):
+                co = _run_git(repo, "checkout", task_branch)
+            elif has_remote_base:
+                co = _run_git(
+                    repo, "checkout", "-B", task_branch, f"{eff.remote}/{eff.branch}"
+                )
+            else:
+                co = _run_git(repo, "checkout", "-B", task_branch)
+
+        if co.returncode != 0:
+            raise BriefError(
+                "git_sync_failed",
+                f"切换任务分支 {task_branch} 失败：{_git_err_detail(co)}",
+                exit_code=1,
+            )
+
+        write_fn()
+        _stage_and_commit_only(repo, rel_task_dir, eff.host, slug, phase)
+
+        push_proc = _run_git(repo, "push", "-u", eff.remote, task_branch)
+        if push_proc.returncode != 0:
+            raise BriefError(
+                "git_sync_failed",
+                f"git push -u {eff.remote} {task_branch} 失败：{_git_err_detail(push_proc)}",
+                exit_code=1,
+            )
+
+        sha = _short_head(repo)
+        url_proc = _run_git(repo, "remote", "get-url", eff.remote)
+        remote_url = url_proc.stdout.strip() if url_proc.returncode == 0 else ""
+        mr_url = derive_mr_url(remote_url, task_branch)
+        return {
+            "synced": True,
+            "sync_mode": "branch-mr",
+            "sync_commit": sha,
+            "sync_branch": task_branch,
+            "mr_url": mr_url,
+        }
+    finally:
+        if orig_branch and orig_branch != "HEAD":
+            _run_git(repo, "checkout", orig_branch)
+        elif orig_sha:
+            _run_git(repo, "checkout", "--detach", orig_sha)
+
+
+# ============================================================
+# 路径布局与解析
+# ============================================================
+
+
+def _build_task_id(slug: str, from_key: str | None, now: datetime) -> str:
+    ts = now.strftime("%Y%m%d-%H%M%S")
+    from_part = _sanitize_token(from_key, fallback="local")
+    rand4 = secrets.token_hex(2)
+    return f"{ts}-{from_part}-{slug}-{rand4}"
+
+
+def _render_brief_dir(
+    eff: EffectiveBriefConfig, task_id: str, now: datetime
+) -> tuple[Path, str]:
+    rel = eff.layout.format(
+        host=eff.host,
+        yyyy=now.strftime("%Y"),
+        mm=now.strftime("%m"),
+        yyyy_mm=now.strftime("%Y-%m"),
+        yyyy_mm_dd=now.strftime("%Y-%m-%d"),
+        proj_key=eff.proj_key,
+        task_id=task_id,
+    )
+    root = eff.storage_root.resolve()
+    target = (root / rel).resolve()
+    if not target.is_relative_to(root) or target == root:
+        raise BriefError(
+            "invalid_path",
+            f"渲染后的任务目录越界存储根目录：{target}（root={root}）",
+            exit_code=2,
+        )
+    rel_task_dir = target.relative_to(root).as_posix()
+    return target, rel_task_dir
+
+
+def _validate_bare_task_id(task_id: str) -> str:
+    if (
+        not task_id
+        or task_id in (".", "..")
+        or "/" in task_id
+        or "\\" in task_id
+        or ".." in task_id
+        or "\x00" in task_id
+    ):
+        raise BriefError(
+            "invalid_brief_id",
+            f"--brief 非法 task_id（禁止路径分隔符或 '..'）：{task_id!r}",
+            exit_code=2,
+        )
+    return task_id
+
+
+def _find_task_dir_in_root(root: Path, task_id: str, preferred_host: str | None) -> Path | None:
+    if not root.is_dir():
+        return None
+    direct = root / task_id
+    if (direct / META_FILENAME).is_file():
+        return direct.resolve()
+
+    def _scan(base: Path) -> Path | None:
+        if not base.is_dir():
+            return None
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            if Path(dirpath).name == task_id and META_FILENAME in filenames:
+                return Path(dirpath).resolve()
+        return None
+
+    if preferred_host:
+        hit = _scan(root / preferred_host)
+        if hit is not None:
+            return hit
+
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name == ".git" or child.name == preferred_host:
+            continue
+        hit = _scan(child)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
+    raw = (brief_arg or "").strip()
+    if not raw:
+        raise BriefError("invalid_brief_id", "--brief 不能为空", exit_code=2)
+
+    p = Path(raw).expanduser()
+    if p.is_file():
+        return p.parent.resolve()
+    if p.is_dir() and ((p / META_FILENAME).is_file() or (p / BRIEF_FILENAME).is_file()):
+        return p.resolve()
+
+    # 若包含路径分隔符或看似显式路径但不存在，则直接报 not found（防误当 task_id）
+    if os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith((".", "~")):
+        if ".." in raw.replace("\\", "/").split("/"):
+            raise BriefError(
+                "invalid_brief_id",
+                f"--brief 非法路径：{raw!r}",
+                exit_code=2,
+            )
+        raise BriefError("brief_not_found", f"未找到任务目录或文件：{raw}", exit_code=3)
+
+    task_id = _validate_bare_task_id(raw)
+
+    if eff.repo_path is not None:
+        hit = _find_task_dir_in_root(eff.repo_path, task_id, eff.host)
+        if hit is not None:
+            return hit
+
+    fallback = (eff.local_briefs_root / task_id).resolve()
+    if not fallback.is_relative_to(eff.local_briefs_root.resolve()):
+        raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
+    if (fallback / META_FILENAME).is_file() or (fallback / BRIEF_FILENAME).is_file():
+        return fallback
+
+    raise BriefError("brief_not_found", f"未找到 task_id 对应的任务：{task_id}", exit_code=3)
+
+
+def _find_branch_mr_meta(
+    eff: EffectiveBriefConfig, brief_arg: str
+) -> tuple[str, str, str, dict] | None:
+    """在 ``branch-mr`` 模式下从远端/本地任务分支定位 ``meta.json``。
+
+    返回 ``(task_branch, git_ref, rel_task_dir, meta_dict)``，未找到返回 ``None``。
+    """
+    if eff.repo_path is None or eff.sync_mode != "branch-mr":
+        return None
+    raw = (brief_arg or "").strip()
+    if not raw or os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith((".", "~")):
+        return None
+    task_id = _validate_bare_task_id(raw)
+    repo = eff.repo_path
+    preferred = f"task/{eff.host}/{task_id}"
+
+    candidates: list[tuple[str, str]] = []
+    seen_refs: set[str] = set()
+
+    ls_rem = _run_git(repo, "ls-remote", "--heads", eff.remote, f"task/*/{task_id}")
+    if ls_rem.returncode == 0:
+        remote_branches: list[str] = []
+        for line in ls_rem.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                remote_branches.append(parts[1][len("refs/heads/") :])
+        remote_branches.sort(key=lambda b: (0 if b == preferred else 1, b))
+        for br in remote_branches:
+            if _fetch_remote_branch(repo, eff.remote, br):
+                ref = f"{eff.remote}/{br}"
+                if ref not in seen_refs:
+                    candidates.append((br, ref))
+                    seen_refs.add(ref)
+
+    ls_loc = _run_git(
+        repo, "for-each-ref", "--format=%(refname:short)", f"refs/heads/task/*/{task_id}"
+    )
+    if ls_loc.returncode == 0:
+        local_branches = sorted(
+            (ln.strip() for ln in ls_loc.stdout.splitlines() if ln.strip()),
+            key=lambda b: (0 if b == preferred else 1, b),
+        )
+        for br in local_branches:
+            if br not in seen_refs:
+                candidates.append((br, br))
+                seen_refs.add(br)
+
+    for br, ref in candidates:
+        tree_proc = _run_git(repo, "ls-tree", "-r", "--name-only", ref)
+        if tree_proc.returncode != 0:
+            continue
+        meta_rel: str | None = None
+        for entry in tree_proc.stdout.splitlines():
+            parts = entry.split("/")
+            if len(parts) >= 2 and parts[-1] == META_FILENAME and parts[-2] == task_id:
+                meta_rel = entry
+                break
+        if not meta_rel:
+            continue
+        show_proc = _run_git(repo, "show", f"{ref}:{meta_rel}")
+        if show_proc.returncode != 0:
+            continue
+        try:
+            meta = json.loads(show_proc.stdout)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        rel_task_dir = meta_rel.rsplit("/", 1)[0]
+        return br, ref, rel_task_dir, meta
+
+    return None
+
+
+def _git_show_optional(repo: Path, ref: str, rel_path: str) -> str | None:
+    proc = _run_git(repo, "show", f"{ref}:{rel_path}")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+# ============================================================
+# 可选 Mesh 跨主机解析与共享 Git --path 校验
+# ============================================================
+
+
+def _resolve_mesh_target(
+    mesh_file: Path | None, to_key: str | None
+) -> dict:
+    empty = {
+        "target_thread_id": None,
+        "target_environment_id": None,
+        "local_environment_id": None,
+        "cross_host": False,
+    }
+    if not mesh_file or not to_key:
+        return empty
+    if not mesh_file.is_file():
+        raise BriefError(
+            "invalid_mesh_file",
+            f"mesh 文件不存在：{mesh_file}",
+            exit_code=2,
+        )
+    try:
+        data = json.loads(mesh_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise BriefError(
+            "invalid_mesh_file",
+            f"mesh 文件读取或解析失败：{mesh_file}：{e}",
+            exit_code=2,
+        ) from e
+    if not isinstance(data, dict):
+        raise BriefError("invalid_mesh_file", "mesh 文件顶层必须是 JSON 对象", exit_code=2)
+
+    local_env = data.get("environmentId") or data.get("localEnvironmentId")
+    threads = data.get("threads")
+    if not isinstance(threads, dict):
+        return {**empty, "local_environment_id": local_env}
+
+    entry = threads.get(to_key)
+    if not isinstance(entry, dict):
+        return {**empty, "local_environment_id": local_env}
+
+    target_thread_id = entry.get("threadId")
+    target_env = (
+        entry.get("environmentId")
+        or data.get("defaultEnvironment")
+        or local_env
+    )
+    cross_host = bool(target_env and local_env and target_env != local_env)
+    return {
+        "target_thread_id": target_thread_id,
+        "target_environment_id": target_env,
+        "local_environment_id": local_env,
+        "cross_host": cross_host,
+    }
+
+
+def _split_path_sha(raw: str) -> tuple[str, str | None]:
+    p = Path(raw).expanduser()
+    if p.exists():
+        return str(p.resolve()), None
+    m = _SHA_SUFFIX_RE.match(raw)
+    if m:
+        return m.group(1), m.group(2)
+    return raw, None
+
+
+def _validate_cross_host_shared_paths(raw_paths: list[str]) -> tuple[list[str], str]:
+    """在 ``sync_mode == "none"`` 且跨主机场景下，校验至少一个 ``--path`` 位于已提交并推送的 Git 仓。"""
+    if not raw_paths:
+        raise BriefError(
+            "cross_host_path_required",
+            "跨主机派单（sync_mode=none）需至少提供一个已提交并推送的共享 Git 仓 --path",
+            exit_code=2,
+        )
+
+    errors: list[str] = []
+    updated: list[str] = []
+    sync_hint = ""
+
+    for raw in raw_paths:
+        path_part, explicit_sha = _split_path_sha(raw)
+        candidate = Path(path_part).expanduser()
+        if not candidate.exists():
+            errors.append(f"{raw}: 文件不存在")
+            updated.append(raw)
+            continue
+        candidate_abs = candidate.resolve()
+        search_dir = candidate_abs if candidate_abs.is_dir() else candidate_abs.parent
+        top_proc = _run_git(search_dir, "rev-parse", "--show-toplevel")
+        if top_proc.returncode != 0:
+            errors.append(f"{raw}: 不在 Git 仓库内")
+            updated.append(str(candidate_abs))
+            continue
+        repo_root = Path(top_proc.stdout.strip()).resolve()
+        rel = candidate_abs.relative_to(repo_root).as_posix()
+
+        ls_proc = _run_git(repo_root, "ls-files", "--error-unmatch", "--", rel)
+        if ls_proc.returncode != 0:
+            errors.append(f"{raw}: 未提交到 Git")
+            updated.append(str(candidate_abs))
+            continue
+        st_proc = _run_git(repo_root, "status", "--porcelain", "--", rel)
+        if st_proc.stdout.strip():
+            errors.append(f"{raw}: 存在未提交改动")
+            updated.append(str(candidate_abs))
+            continue
+
+        # 确定 commit SHA
+        if explicit_sha:
+            sha = explicit_sha
+            cat_proc = _run_git(repo_root, "rev-parse", "--verify", f"{sha}^{{commit}}")
+            if cat_proc.returncode != 0:
+                errors.append(f"{raw}: commit SHA {sha} 不存在")
+                updated.append(str(candidate_abs))
+                continue
+        else:
+            log_proc = _run_git(repo_root, "log", "-1", "--format=%h", "--", rel)
+            if log_proc.returncode != 0 or not log_proc.stdout.strip():
+                errors.append(f"{raw}: 无法解析提交 SHA")
+                updated.append(str(candidate_abs))
+                continue
+            sha = log_proc.stdout.strip()
+
+        # 校验已推送至远端跟踪分支
+        upstream_proc = _run_git(
+            repo_root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"
+        )
+        if upstream_proc.returncode == 0 and upstream_proc.stdout.strip():
+            upstream_ref = upstream_proc.stdout.strip()
+            remote_name, _, branch_name = upstream_ref.partition("/")
+        else:
+            remote_proc = _run_git(repo_root, "remote")
+            remotes = [r.strip() for r in remote_proc.stdout.splitlines() if r.strip()]
+            if not remotes:
+                errors.append(f"{raw}: 仓库未配置 remote")
+                updated.append(str(candidate_abs))
+                continue
+            remote_name = "origin" if "origin" in remotes else remotes[0]
+            br_proc = _run_git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+            branch_name = br_proc.stdout.strip() or "main"
+            upstream_ref = f"{remote_name}/{branch_name}"
+
+        anc_proc = _run_git(repo_root, "merge-base", "--is-ancestor", sha, upstream_ref)
+        if anc_proc.returncode != 0:
+            errors.append(f"{raw}: 提交 {sha} 尚未推送到 {upstream_ref}")
+            updated.append(str(candidate_abs))
+            continue
+
+        annotated = f"{candidate_abs}@{sha}"
+        updated.append(annotated)
+        if not sync_hint:
+            sync_hint = _sync_hint(repo_root, remote_name, branch_name)
+
+    if not sync_hint:
+        detail = "；".join(errors) if errors else "未找到已提交并推送的共享仓路径"
+        raise BriefError(
+            "cross_host_path_not_synced",
+            f"跨主机校验失败：{detail}",
+            exit_code=2,
+        )
+    return updated, sync_hint
+
+
+# ============================================================
+# 经验隔离与软召回（生成 ⊥ 验证）
+# ============================================================
+
+
+def _maybe_recall_experience(
+    *,
+    role: str,
+    eff: EffectiveBriefConfig,
+    brief_dir: Path,
+    slug: str,
+    summary: str,
+) -> tuple[int, str | None, str | None]:
+    """返回 ``(injected_count, skipped_reason, experience_md_path)``。"""
+    if role == "review":
+        return 0, "review-role-isolated", None
+    if role != "implement":
+        return 0, f"{role}-role-skipped", None
+
+    exp_cfg = eff.loaded_config.experience
+    if not exp_cfg.enabled:
+        return 0, None, None
+
+    try:
+        from . import experience as _experience
+
+        client = _experience.from_config(exp_cfg, eff.proj_root)
+        if client is None:
+            return 0, None, None
+        query = f"{slug} {summary}".strip()[:200]
+        result = _experience.recall(client, exp_cfg, phase="implement", query=query)
+        block = _experience.render_block(
+            result, max_tokens=exp_cfg.inject_max_tokens("implement")
+        )
+        if not block:
+            return 0, None, None
+        exp_path = brief_dir / "implement.experience.md"
+        _atomic_write_text(exp_path, block)
+        count = block.count(_experience.INJECTION_TAG)
+        return count, None, str(exp_path)
+    except Exception:
+        return 0, None, None
+
+
+# ============================================================
+# 子命令：pack
+# ============================================================
+
+
+def _render_pointer_brief_md(
+    *,
+    brief_id: str,
+    slug: str,
+    role: str,
+    host: str,
+    summary: str,
+    paths: list[str],
+    verify_cmd: str | None,
+    from_key: str | None,
+    to_key: str | None,
+    trace: str,
+    hop: int,
+    reply_chain: list[str],
+    created_at: str,
+) -> str:
+    lines = [
+        f"# {slug}",
+        "",
+        f"- **brief_id**: `{brief_id}`",
+        f"- **role**: `{role}`",
+        f"- **host**: `{host}`",
+        f"- **trace**: `{trace}`",
+        f"- **hop**: `{hop}/3`",
+        f"- **created_at**: `{created_at}`",
+    ]
+    if from_key:
+        lines.append(f"- **from**: `{from_key}`")
+    if to_key:
+        lines.append(f"- **to**: `{to_key}`")
+    if reply_chain:
+        lines.append(f"- **reply_chain**: `{','.join(reply_chain)}`")
+    if verify_cmd:
+        lines.append(f"- **verify**: `{verify_cmd}`")
+    lines.extend(["", "## Summary", "", summary, ""])
+    if paths:
+        lines.extend(["## Paths", ""])
+        for item in paths:
+            lines.append(f"- `{item}`")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _build_spawn_message(
+    *,
+    brief_id: str,
+    summary: str,
+    paths: list[str],
+    trace: str,
+    hop: int,
+    from_key: str | None,
+    to_key: str | None,
+    reply_chain: list[str],
+    sync_commit: str | None,
+    sync_hint: str,
+    mr_url: str | None,
+    storage_mode: str,
+    repo_path: Path | None,
+) -> str:
+    header_parts = [f"[DISPATCH]", f"brief={brief_id}", f"trace={trace}", f"hop={hop}/3"]
+    if from_key:
+        header_parts.append(f"from={from_key}")
+    if to_key:
+        header_parts.append(f"to={to_key}")
+    if reply_chain:
+        header_parts.append(f"reply_chain={','.join(reply_chain)}")
+
+    lines = [" ".join(header_parts), f"summary: {summary}"]
+    if paths:
+        display_paths: list[str] = []
+        for item in paths:
+            if sync_commit and storage_mode == "repo" and repo_path is not None and "@" not in item:
+                item_path = Path(item)
+                if item_path.is_absolute() and item_path.is_relative_to(repo_path):
+                    display_paths.append(f"{item_path.relative_to(repo_path).as_posix()}@{sync_commit}")
+                    continue
+            display_paths.append(item)
+        lines.append(f"paths: {', '.join(display_paths)}")
+    if mr_url:
+        lines.append(f"mr_url: {mr_url}")
+    if sync_hint:
+        lines.append(f"sync: {sync_hint}")
+    return "\n".join(lines)
+
+
+def _pack(args: argparse.Namespace) -> dict:
+    slug = _validate_slug(args.slug)
+    summary = (_arg_opt(args, "summary") or _arg_opt(args, "goal") or "").strip()
+    if not summary:
+        raise BriefError("missing_summary", "必须提供 --summary 或 --goal", exit_code=2)
+
+    hop = args.hop
+    if hop < 1 or hop > 3:
+        raise BriefError("invalid_hop", f"--hop 必须在 1..3 之间，实得 {hop}", exit_code=2)
+
+    body_sources = sum(
+        bool(x)
+        for x in (
+            args.body_file is not None,
+            bool(args.stdin),
+            args.body is not None,
+        )
+    )
+    if body_sources > 1:
+        raise BriefError(
+            "conflicting_args",
+            "--body-file / --stdin / --body 互斥，只能传其一",
+            exit_code=2,
+        )
+
+    body_text: str | None = None
+    if args.body_file is not None:
+        bf = Path(args.body_file).expanduser()
+        if not bf.is_file():
+            raise BriefError("body_file_not_found", f"--body-file 不存在：{bf}", exit_code=3)
+        body_text = bf.read_text(encoding="utf-8")
+    elif args.stdin:
+        body_text = sys.stdin.read()
+    elif args.body is not None:
+        body_text = args.body
+
+    eff = _resolve_effective_config(args)
+
+    # 解析可选 T3 mesh（仅当 --to 与 mesh_file 同时提供）
+    mesh_info = _resolve_mesh_target(eff.mesh_file, _arg_opt(args, "to_key"))
+    cross_host = bool(mesh_info["cross_host"])
+
+    raw_paths: list[str] = []
+    for item in (getattr(args, "paths", None) or []):
+        if item:
+            p_str, sha = _split_path_sha(item)
+            raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
+
+    sync_hint = ""
+    if cross_host and eff.sync_mode == "none":
+        raw_paths, sync_hint = _validate_cross_host_shared_paths(raw_paths)
+
+    if eff.sync_mode == "rebase-push":
+        _pre_sync_rebase_push(eff)
+
+    now = datetime.now().astimezone()
+    created_at = _io.now_iso()
+    from_key = _arg_opt(args, "from_key")
+    to_key = _arg_opt(args, "to_key")
+    reply_chain = [
+        x.strip()
+        for x in (getattr(args, "reply_chain", None) or "").split(",")
+        if x.strip()
+    ]
+    trace = _arg_opt(args, "trace") or f"{now.strftime('%Y%m%d')}-{to_key or slug}-{slug}"
+    task_id = _build_task_id(slug, from_key, now)
+    brief_dir, rel_task_dir = _render_brief_dir(eff, task_id, now)
+
+    planned_sync_branch: str | None = None
+    if eff.sync_mode == "branch-mr":
+        planned_sync_branch = f"task/{eff.host}/{task_id}"
+    elif eff.sync_mode == "rebase-push":
+        planned_sync_branch = eff.branch
+
+    exp_injected = 0
+    exp_skipped: str | None = None
+    brief_path: str | None = None
+    brief_sha256: str | None = None
+    final_paths: list[str] = []
+
+    def _write_pack_files() -> None:
+        nonlocal exp_injected, exp_skipped, brief_path, brief_sha256, final_paths
+        brief_dir.mkdir(parents=True, exist_ok=True)
+        final_paths = list(raw_paths)
+
+        brief_md_file = brief_dir / BRIEF_FILENAME
+        if body_text is not None:
+            _atomic_write_text(brief_md_file, body_text)
+            brief_path = str(brief_md_file)
+            brief_sha256 = _sha256_file(brief_md_file)
+            if brief_path not in final_paths:
+                final_paths.append(brief_path)
+        elif eff.repo_path is not None:
+            thin_md = _render_pointer_brief_md(
+                brief_id=task_id,
+                slug=slug,
+                role=args.role,
+                host=eff.host,
+                summary=summary,
+                paths=final_paths,
+                verify_cmd=_arg_opt(args, "verify"),
+                from_key=from_key,
+                to_key=to_key,
+                trace=trace,
+                hop=hop,
+                reply_chain=reply_chain,
+                created_at=created_at,
+            )
+            _atomic_write_text(brief_md_file, thin_md)
+            brief_path = str(brief_md_file)
+            brief_sha256 = _sha256_file(brief_md_file)
+            if brief_path not in final_paths:
+                final_paths.append(brief_path)
+
+        exp_injected, exp_skipped, exp_path = _maybe_recall_experience(
+            role=args.role,
+            eff=eff,
+            brief_dir=brief_dir,
+            slug=slug,
+            summary=summary,
+        )
+        if exp_path and exp_path not in final_paths:
+            final_paths.append(exp_path)
+
+        meta = {
+            "schema_version": SCHEMA_VERSION,
+            "brief_id": task_id,
+            "slug": slug,
+            "trace": trace,
+            "role": args.role,
+            "summary": summary,
+            "host": eff.host,
+            "storage_mode": eff.storage_mode,
+            "repo_path": str(eff.repo_path) if eff.repo_path else None,
+            "sync_mode": eff.sync_mode,
+            "sync_branch": planned_sync_branch,
+            "rel_task_dir": rel_task_dir,
+            "paths": final_paths,
+            "brief_path": brief_path,
+            "brief_sha256": brief_sha256,
+            "result_json_path": str(brief_dir / RESULT_JSON_FILENAME),
+            "done_marker_path": str(brief_dir / DONE_FILENAME),
+            "verify_cmd": _arg_opt(args, "verify"),
+            "from_key": from_key,
+            "to_key": to_key,
+            "target_thread_id": mesh_info["target_thread_id"],
+            "target_environment_id": mesh_info["target_environment_id"],
+            "cross_host": cross_host,
+            "hop": hop,
+            "reply_chain": reply_chain,
+            "proj_key": eff.proj_key,
+            "cwd": str(Path.cwd().resolve()),
+            "created_at": created_at,
+        }
+        _atomic_write_json(brief_dir / META_FILENAME, meta)
+
+    sync_info = {
+        "synced": False,
+        "sync_mode": eff.sync_mode,
+        "sync_commit": None,
+        "sync_branch": planned_sync_branch,
+        "mr_url": None,
+    }
+    if eff.sync_mode == "rebase-push":
+        _write_pack_files()
+        sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "pack")
+        if eff.repo_path is not None:
+            sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+    elif eff.sync_mode == "branch-mr":
+        assert planned_sync_branch is not None
+        sync_info = _run_in_branch_mr(
+            eff,
+            task_branch=planned_sync_branch,
+            rel_task_dir=rel_task_dir,
+            slug=slug,
+            phase="pack",
+            write_fn=_write_pack_files,
+        )
+        if eff.repo_path is not None:
+            sync_hint = _sync_hint(eff.repo_path, eff.remote, planned_sync_branch)
+    else:
+        _write_pack_files()
+
+    spawn_message = _build_spawn_message(
+        brief_id=task_id,
+        summary=summary,
+        paths=final_paths,
+        trace=trace,
+        hop=hop,
+        from_key=from_key,
+        to_key=to_key,
+        reply_chain=reply_chain,
+        sync_commit=sync_info["sync_commit"],
+        sync_hint=sync_hint,
+        mr_url=sync_info["mr_url"],
+        storage_mode=eff.storage_mode,
+        repo_path=eff.repo_path,
+    )
+
+    out: dict = {
+        "ok": True,
+        "brief_id": task_id,
+        "slug": slug,
+        "trace": trace,
+        "role": args.role,
+        "summary": summary,
+        "host": eff.host,
+        "storage_mode": eff.storage_mode,
+        "repo_path": str(eff.repo_path) if eff.repo_path else None,
+        "brief_dir": str(brief_dir),
+        "meta_json_path": str(brief_dir / META_FILENAME),
+        "brief_path": brief_path,
+        "brief_sha256": brief_sha256,
+        "paths": final_paths,
+        "cross_host": cross_host,
+        "target_thread_id": mesh_info["target_thread_id"],
+        "target_environment_id": mesh_info["target_environment_id"],
+        "hop": hop,
+        "reply_chain": reply_chain,
+        "experience_injected": exp_injected,
+        "spawn_message": spawn_message,
+        "spawn_bytes": len(spawn_message.encode("utf-8")),
+        **sync_info,
+    }
+    if exp_skipped is not None:
+        out["experience_skipped"] = exp_skipped
+    if len(summary) > SUMMARY_WARN_CHARS:
+        out["warning"] = "summary_long_prefer_file"
+    if sync_hint:
+        out["sync_hint"] = sync_hint
+    return out
+
+
+# ============================================================
+# 子命令：record
+# ============================================================
+
+
+def _build_callback_message(
+    *,
+    brief_id: str,
+    status: str,
+    summary: str,
+    paths: list[str],
+    callback_target: str | None,
+    remaining_reply_chain: list[str],
+    mr: str | None,
+    sync_commit: str | None,
+    sync_hint: str,
+    storage_mode: str,
+    repo_path: Path | None,
+) -> str:
+    header_parts = ["[CALLBACK]", f"status={status}", f"brief={brief_id}"]
+    if callback_target:
+        header_parts.append(f"to={callback_target}")
+    header_parts.append(f"reply_chain={','.join(remaining_reply_chain)}")
+
+    lines = [" ".join(header_parts), f"summary: {summary}"]
+    if paths:
+        display_paths: list[str] = []
+        for item in paths:
+            if sync_commit and storage_mode == "repo" and repo_path is not None and "@" not in item:
+                item_path = Path(item)
+                if item_path.is_absolute() and item_path.is_relative_to(repo_path):
+                    display_paths.append(f"{item_path.relative_to(repo_path).as_posix()}@{sync_commit}")
+                    continue
+            display_paths.append(item)
+        lines.append(f"paths: {', '.join(display_paths)}")
+    if mr:
+        lines.append(f"mr: {mr}")
+    if sync_hint:
+        lines.append(f"sync: {sync_hint}")
+    return "\n".join(lines)
+
+
+def _record(args: argparse.Namespace) -> tuple[dict, int]:
+    if args.run_verify and args.skip_verify_reason:
+        raise BriefError(
+            "conflicting_args",
+            "--run-verify 与 --skip-verify-reason 互斥",
+            exit_code=2,
+        )
+
+    eff = _resolve_effective_config(args)
+
+    # 强制前置同步：读 meta.json 前先 fetch + pull --rebase --autostash
+    if eff.sync_mode == "rebase-push":
+        _pre_sync_rebase_push(eff)
+
+    branch_mr_hit: tuple[str, str, str, dict] | None = None
+    try:
+        brief_dir = _resolve_brief_dir(args.brief, eff)
+    except BriefError as e:
+        if e.code != "brief_not_found" or eff.sync_mode != "branch-mr":
+            raise
+        branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
+        if branch_mr_hit is None:
+            raise
+        assert eff.repo_path is not None
+        _, _, hit_rel_dir, meta = branch_mr_hit
+        brief_dir = (eff.repo_path / hit_rel_dir).resolve()
+        meta_path = brief_dir / META_FILENAME
+    else:
+        meta_path = brief_dir / META_FILENAME
+        if not meta_path.is_file():
+            raise BriefError("brief_not_found", f"缺少 meta.json：{meta_path}", exit_code=3)
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise BriefError("invalid_meta", f"meta.json 解析失败：{e}", exit_code=1) from e
+
+    brief_id = str(meta.get("brief_id") or brief_dir.name)
+    slug = str(meta.get("slug") or brief_id)
+    verify_cmd = meta.get("verify_cmd")
+
+    result_paths: list[str] = []
+    for item in (getattr(args, "paths", None) or []):
+        if item:
+            p_str, sha = _split_path_sha(item)
+            val = f"{p_str}@{sha}" if sha else p_str
+            if val not in result_paths:
+                result_paths.append(val)
+    result_md_arg = _arg_opt(args, "result_md")
+    if result_md_arg:
+        p_str, sha = _split_path_sha(result_md_arg)
+        val = f"{p_str}@{sha}" if sha else p_str
+        if val not in result_paths:
+            result_paths.append(val)
+
+    # 真实校验门禁
+    verify_rc: int | None = None
+    verify_log_path: str | None = None
+    verify_log_text: str | None = None
+    verify_skipped_reason: str | None = _arg_opt(args, "skip_verify_reason")
+    should_verify = bool(verify_cmd) and (
+        bool(args.run_verify) or (args.status == "DONE" and not verify_skipped_reason)
+    )
+    if should_verify and verify_cmd:
+        raw_cwd = meta.get("cwd")
+        verify_cwd = Path(raw_cwd) if raw_cwd and Path(raw_cwd).is_dir() else Path.cwd()
+        log_file = brief_dir / VERIFY_LOG_FILENAME
+        try:
+            proc = subprocess.run(
+                verify_cmd,
+                shell=True,
+                cwd=verify_cwd,
+                capture_output=True,
+                text=True,
+                timeout=args.verify_timeout,
+                check=False,
+            )
+            verify_rc = proc.returncode
+            verify_log_text = (
+                f"$ {verify_cmd}\n"
+                f"cwd: {verify_cwd}\n"
+                f"rc: {verify_rc}\n"
+                f"\n--- stdout ---\n{proc.stdout}\n"
+                f"\n--- stderr ---\n{proc.stderr}\n"
+            )
+        except subprocess.TimeoutExpired as e:
+            verify_rc = 124
+            stdout_s = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            stderr_s = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+            verify_log_text = (
+                f"$ {verify_cmd}\n"
+                f"cwd: {verify_cwd}\n"
+                f"rc: {verify_rc} (timeout after {args.verify_timeout}s)\n"
+                f"\n--- stdout ---\n{stdout_s}\n"
+                f"\n--- stderr ---\n{stderr_s}\n"
+            )
+        if branch_mr_hit is None:
+            _atomic_write_text(log_file, verify_log_text)
+        verify_log_path = str(log_file)
+
+    now_iso = _io.now_iso()
+    result_json_path = brief_dir / RESULT_JSON_FILENAME
+    done_marker_path = brief_dir / DONE_FILENAME
+
+    rel_task_dir = (
+        branch_mr_hit[2]
+        if branch_mr_hit is not None
+        else meta.get("rel_task_dir")
+    )
+    if not rel_task_dir and eff.repo_path is not None and brief_dir.is_relative_to(eff.repo_path):
+        rel_task_dir = brief_dir.relative_to(eff.repo_path).as_posix()
+
+    if args.status == "DONE" and verify_rc is not None and verify_rc != 0:
+        fail_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "brief_id": brief_id,
+            "slug": slug,
+            "status": "VERIFY_FAILED",
+            "requested_status": args.status,
+            "summary": args.summary,
+            "host": eff.host,
+            "paths": result_paths,
+            "files": _arg_opt(args, "files"),
+            "commit": _arg_opt(args, "commit"),
+            "mr": _arg_opt(args, "mr"),
+            "verify_cmd": verify_cmd,
+            "verify_rc": verify_rc,
+            "verify_log": verify_log_path,
+            "recorded_at": now_iso,
+        }
+        if eff.sync_mode == "branch-mr" and rel_task_dir:
+            task_branch = (
+                branch_mr_hit[0]
+                if branch_mr_hit is not None
+                else (meta.get("sync_branch") or f"task/{eff.host}/{brief_id}")
+            )
+
+            def _write_fail() -> None:
+                if verify_log_text is not None:
+                    _atomic_write_text(brief_dir / VERIFY_LOG_FILENAME, verify_log_text)
+                _atomic_write_json(result_json_path, fail_payload)
+
+            _run_in_branch_mr(
+                eff,
+                task_branch=task_branch,
+                rel_task_dir=rel_task_dir,
+                slug=slug,
+                phase="record",
+                write_fn=_write_fail,
+            )
+        else:
+            _atomic_write_json(result_json_path, fail_payload)
+        err_out: dict = {
+            "ok": False,
+            "error": "verify_failed",
+            "message": f"verify_cmd 执行失败（rc={verify_rc}），拒绝标记 DONE",
+            "brief_id": brief_id,
+            "status": "VERIFY_FAILED",
+            "verify_rc": verify_rc,
+            "verify_log": verify_log_path,
+            "result_json_path": str(result_json_path),
+        }
+        return err_out, 1
+
+    result_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "brief_id": brief_id,
+        "slug": slug,
+        "status": args.status,
+        "summary": args.summary,
+        "host": eff.host,
+        "paths": result_paths,
+        "files": _arg_opt(args, "files"),
+        "commit": _arg_opt(args, "commit"),
+        "mr": _arg_opt(args, "mr"),
+        "verify_cmd": verify_cmd,
+        "verify_rc": verify_rc,
+        "verify_log": verify_log_path,
+        "verify_skipped_reason": verify_skipped_reason,
+        "recorded_at": now_iso,
+    }
+
+    def _write_record_files() -> None:
+        if branch_mr_hit is not None and verify_log_text is not None:
+            _atomic_write_text(brief_dir / VERIFY_LOG_FILENAME, verify_log_text)
+        _atomic_write_json(result_json_path, result_payload)
+        _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
+
+    sync_info = {
+        "synced": False,
+        "sync_mode": eff.sync_mode,
+        "sync_commit": None,
+        "sync_branch": meta.get("sync_branch"),
+        "mr_url": None,
+    }
+    sync_hint = ""
+    if eff.sync_mode == "rebase-push" and rel_task_dir:
+        _write_record_files()
+        sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
+        if eff.repo_path is not None:
+            sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+    elif eff.sync_mode == "branch-mr" and rel_task_dir:
+        task_branch = (
+            branch_mr_hit[0]
+            if branch_mr_hit is not None
+            else (meta.get("sync_branch") or f"task/{eff.host}/{brief_id}")
+        )
+        sync_info = _run_in_branch_mr(
+            eff,
+            task_branch=task_branch,
+            rel_task_dir=rel_task_dir,
+            slug=slug,
+            phase="record",
+            write_fn=_write_record_files,
+        )
+        if eff.repo_path is not None:
+            sync_hint = _sync_hint(eff.repo_path, eff.remote, task_branch)
+    else:
+        _write_record_files()
+
+    # 自动 reply_chain pop_last
+    raw_chain = list(meta.get("reply_chain") or [])
+    if raw_chain:
+        callback_target = raw_chain[-1]
+        remaining_reply_chain = raw_chain[:-1]
+    else:
+        callback_target = meta.get("from_key")
+        remaining_reply_chain = []
+
+    mr_display = _arg_opt(args, "mr") or sync_info["mr_url"]
+    callback_message = _build_callback_message(
+        brief_id=brief_id,
+        status=args.status,
+        summary=args.summary,
+        paths=result_paths,
+        callback_target=callback_target,
+        remaining_reply_chain=remaining_reply_chain,
+        mr=mr_display,
+        sync_commit=sync_info["sync_commit"],
+        sync_hint=sync_hint,
+        storage_mode=eff.storage_mode,
+        repo_path=eff.repo_path,
+    )
+
+    out: dict = {
+        "ok": True,
+        "brief_id": brief_id,
+        "slug": slug,
+        "status": args.status,
+        "summary": args.summary,
+        "paths": result_paths,
+        "verify_rc": verify_rc,
+        "verify_log": verify_log_path,
+        "verify_skipped_reason": verify_skipped_reason,
+        "result_json_path": str(result_json_path),
+        "done_marker_path": str(done_marker_path),
+        "callback_target": callback_target,
+        "remaining_reply_chain": remaining_reply_chain,
+        "callback_message": callback_message,
+        "spawn_bytes": len(callback_message.encode("utf-8")),
+        **sync_info,
+    }
+    if len(args.summary) > SUMMARY_WARN_CHARS:
+        out["warning"] = "summary_long_prefer_file"
+    if sync_hint:
+        out["sync_hint"] = sync_hint
+    return out, 0
+
+
+# ============================================================
+# 子命令：inspect
+# ============================================================
+
+
+def _inspect(args: argparse.Namespace) -> dict | str:
+    eff = _resolve_effective_config(args)
+    if eff.sync_mode == "rebase-push":
+        _pre_sync_rebase_push(eff)
+
+    branch_mr_hit: tuple[str, str, str, dict] | None = None
+    try:
+        brief_dir = _resolve_brief_dir(args.brief, eff)
+    except BriefError as e:
+        if e.code != "brief_not_found" or eff.sync_mode != "branch-mr":
+            raise
+        branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
+        if branch_mr_hit is None:
+            raise
+        assert eff.repo_path is not None
+        _, git_ref, hit_rel_dir, meta = branch_mr_hit
+        brief_dir = (eff.repo_path / hit_rel_dir).resolve()
+        meta_path = brief_dir / META_FILENAME
+        result_json_path = brief_dir / RESULT_JSON_FILENAME
+
+        raw_res = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{RESULT_JSON_FILENAME}")
+        result_data: dict | None = None
+        if raw_res is not None:
+            try:
+                result_data = json.loads(raw_res)
+            except json.JSONDecodeError as err:
+                raise BriefError("invalid_result", f"RESULT.json 解析失败：{err}", exit_code=1) from err
+        done_exists = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{DONE_FILENAME}") is not None
+        if args.full:
+            raw_md = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{RESULT_MD_FILENAME}")
+            if raw_md is None:
+                raise BriefError(
+                    "result_md_not_found",
+                    f"未找到 RESULT.md：{git_ref}:{hit_rel_dir}/{RESULT_MD_FILENAME}",
+                    exit_code=3,
+                )
+            return raw_md
+    else:
+        meta_path = brief_dir / META_FILENAME
+        if not meta_path.is_file():
+            raise BriefError("brief_not_found", f"缺少 meta.json：{meta_path}", exit_code=3)
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise BriefError("invalid_meta", f"meta.json 解析失败：{e}", exit_code=1) from e
+
+        result_json_path = brief_dir / RESULT_JSON_FILENAME
+        result_data = None
+        if result_json_path.is_file():
+            try:
+                result_data = json.loads(result_json_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as e:
+                raise BriefError("invalid_result", f"RESULT.json 解析失败：{e}", exit_code=1) from e
+
+        done_exists = (brief_dir / DONE_FILENAME).is_file()
+        if args.full:
+            candidate = brief_dir / RESULT_MD_FILENAME
+            if not candidate.is_file() and result_data:
+                for item in result_data.get("paths") or []:
+                    p_str, _ = _split_path_sha(item)
+                    p = Path(p_str)
+                    if p.name == RESULT_MD_FILENAME and p.is_file():
+                        candidate = p
+                        break
+            if not candidate.is_file():
+                raise BriefError(
+                    "result_md_not_found",
+                    f"未找到 RESULT.md：{brief_dir / RESULT_MD_FILENAME}",
+                    exit_code=3,
+                )
+            return candidate.read_text(encoding="utf-8")
+
+    meta_paths = list(meta.get("paths") or [])
+    result_paths = list((result_data or {}).get("paths") or [])
+    merged_paths: list[str] = []
+    for item in [*result_paths, *meta_paths]:
+        if item not in merged_paths:
+            merged_paths.append(item)
+
+    return {
+        "ok": True,
+        "brief_id": meta.get("brief_id") or brief_dir.name,
+        "slug": meta.get("slug"),
+        "role": meta.get("role"),
+        "host": (result_data or {}).get("host") or meta.get("host"),
+        "origin_host": meta.get("host"),
+        "storage_mode": meta.get("storage_mode"),
+        "sync_mode": eff.sync_mode,
+        "sync_branch": meta.get("sync_branch"),
+        "status": (result_data or {}).get("status") or "PENDING",
+        "summary": (result_data or {}).get("summary") or meta.get("summary"),
+        "paths": merged_paths,
+        "result_paths": result_paths,
+        "brief_paths": meta_paths,
+        "verify_rc": (result_data or {}).get("verify_rc"),
+        "commit": (result_data or {}).get("commit"),
+        "mr": (result_data or {}).get("mr"),
+        "done": done_exists,
+        "brief_dir": str(brief_dir),
+        "meta_json_path": str(meta_path),
+        "result_json_path": str(result_json_path),
+    }
+
+
+# ============================================================
+# CLI 入口
+# ============================================================
+
+
+def cli_pack(args: argparse.Namespace) -> None:
+    try:
+        _io.emit(_pack(args))
+    except BriefError as e:
+        _io.emit_error(e.code, e.message, exit_code=e.exit_code)
+
+
+def cli_record(args: argparse.Namespace) -> None:
+    try:
+        payload, code = _record(args)
+        if code == 0:
+            _io.emit(payload)
+        else:
+            sys.stdout.write(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
+            sys.stdout.flush()
+            sys.exit(code)
+    except BriefError as e:
+        _io.emit_error(e.code, e.message, exit_code=e.exit_code)
+
+
+def cli_inspect(args: argparse.Namespace) -> None:
+    try:
+        res = _inspect(args)
+        if isinstance(res, str):
+            sys.stdout.write(res)
+            sys.stdout.flush()
+        else:
+            _io.emit(res)
+    except BriefError as e:
+        _io.emit_error(e.code, e.message, exit_code=e.exit_code)

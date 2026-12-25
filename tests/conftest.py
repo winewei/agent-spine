@@ -12,11 +12,23 @@ from npc import paths as _paths
 
 
 @pytest.fixture(autouse=True)
-def _isolate_host_env(monkeypatch):
+def _isolate_host_env(monkeypatch, tmp_path: Path):
     """屏蔽开发机宿主环境：CLAUDE_CONFIG_DIR 会把 session 目录重定向到真实配置目录，
-    NPC_SESSION_ID 会让 sub-agent 扫描按真实 session 过滤，二者都会让 fake HOME 失效。"""
+    NPC_SESSION_ID 会让 sub-agent 扫描按真实 session 过滤，NPC_CONFIG_HOME 与
+    NPC_BRIEF_* 会让宿主全局 config.toml / brief 配置污染单测。"""
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("NPC_SESSION_ID", raising=False)
+    monkeypatch.setenv("NPC_CONFIG_HOME", str(tmp_path / "_npc_config_home"))
+    for var in (
+        "NPC_BRIEF_REPO",
+        "NPC_BRIEF_HOST",
+        "NPC_BRIEF_LAYOUT",
+        "NPC_BRIEF_SYNC_MODE",
+        "NPC_BRIEF_REMOTE",
+        "NPC_BRIEF_BRANCH",
+        "NPC_BRIEF_MESH_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 @pytest.fixture
