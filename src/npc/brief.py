@@ -1601,6 +1601,28 @@ def _pack(args: argparse.Namespace) -> dict:
 # ============================================================
 
 
+def _normalize_synced_repo_paths(
+    eff: EffectiveBriefConfig, raw_paths: list[str]
+) -> list[str]:
+    """在同步模式下将位于 ``repo_path`` 内的路径转为仓内相对 POSIX 路径，便于跨 clone 解析。"""
+    if eff.sync_mode == "none" or eff.repo_path is None or not raw_paths:
+        return list(raw_paths)
+    repo_root = eff.repo_path.resolve()
+    out: list[str] = []
+    for item in raw_paths:
+        p_str, explicit_sha = _split_path_sha(item)
+        p = Path(p_str).expanduser()
+        p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
+        if p_res.is_relative_to(repo_root) and p_res != repo_root:
+            rel = p_res.relative_to(repo_root).as_posix()
+            val = f"{rel}@{explicit_sha}" if explicit_sha else rel
+        else:
+            val = item
+        if val not in out:
+            out.append(val)
+    return out
+
+
 def _build_callback_message(
     *,
     brief_id: str,
@@ -1628,6 +1650,9 @@ def _build_callback_message(
                 item_path = Path(item)
                 if item_path.is_absolute() and item_path.is_relative_to(repo_path):
                     display_paths.append(f"{item_path.relative_to(repo_path).as_posix()}@{sync_commit}")
+                    continue
+                if not item_path.is_absolute() and ".." not in item_path.parts:
+                    display_paths.append(f"{item_path.as_posix().lstrip('./')}@{sync_commit}")
                     continue
             display_paths.append(item)
         lines.append(f"paths: {', '.join(display_paths)}")
@@ -1826,7 +1851,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "requested_status": args.status,
             "summary": args.summary,
             "host": eff.host,
-            "paths": result_paths,
+            "repo_path": str(eff.repo_path) if eff.repo_path else None,
+            "paths": stored_result_paths,
             "files": _arg_opt(args, "files"),
             "commit": _arg_opt(args, "commit"),
             "mr": _arg_opt(args, "mr"),
@@ -1844,7 +1870,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "status": args.status,
             "summary": args.summary,
             "host": eff.host,
-            "paths": result_paths,
+            "repo_path": str(eff.repo_path) if eff.repo_path else None,
+            "paths": stored_result_paths,
             "files": _arg_opt(args, "files"),
             "commit": _arg_opt(args, "commit"),
             "mr": _arg_opt(args, "mr"),
@@ -1868,6 +1895,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             **fail_sync,
         }
 
+    stored_result_paths = _normalize_synced_repo_paths(eff, result_paths)
     sync_info = {
         "synced": False,
         "sync_mode": eff.sync_mode,
@@ -1950,7 +1978,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         brief_id=brief_id,
         status=args.status,
         summary=args.summary,
-        paths=result_paths,
+        paths=stored_result_paths,
         callback_target=callback_target,
         remaining_reply_chain=remaining_reply_chain,
         mr=mr_display,
@@ -1966,7 +1994,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         "slug": slug,
         "status": args.status,
         "summary": args.summary,
-        "paths": result_paths,
+        "paths": stored_result_paths,
         "verify_rc": verify_rc,
         "verify_log": verify_log_path,
         "verify_skipped_reason": verify_skipped_reason,
@@ -1988,6 +2016,105 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
 # ============================================================
 # 子命令：inspect
 # ============================================================
+
+
+def _read_full_result_content(
+    eff: EffectiveBriefConfig,
+    *,
+    brief_dir: Path,
+    result_data: dict | None,
+    git_ref: str | None = None,
+    hit_rel_dir: str | None = None,
+) -> str:
+    """统一解析 ``inspect --full`` 目标文本，严格遵守记录的 ``@SHA`` 修订并兼容跨 clone 相对路径。"""
+    if git_ref is not None and eff.repo_path is not None and hit_rel_dir:
+        raw_md = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{RESULT_MD_FILENAME}")
+        if raw_md is not None:
+            return raw_md
+    else:
+        local_default = brief_dir / RESULT_MD_FILENAME
+        if local_default.is_file():
+            return local_default.read_text(encoding="utf-8")
+
+    if result_data:
+        repo_root = eff.repo_path.resolve() if eff.repo_path is not None else None
+        origin_repo_raw = result_data.get("repo_path")
+        origin_repo_root = (
+            Path(origin_repo_raw).expanduser().resolve()
+            if isinstance(origin_repo_raw, str) and origin_repo_raw.strip()
+            else None
+        )
+        recorded_items = list(result_data.get("paths") or [])
+
+        def _full_rank(item: str) -> int:
+            p_str, _ = _split_path_sha(item)
+            name = Path(p_str).name
+            if name == RESULT_MD_FILENAME:
+                return 0
+            if name.lower().endswith(".md"):
+                return 1
+            return 2
+
+        for item in sorted(recorded_items, key=_full_rank):
+            p_str, explicit_sha = _split_path_sha(item)
+            p = Path(p_str).expanduser()
+
+            rel_in_repo: str | None = None
+            if not p.is_absolute():
+                cand_rel = p.as_posix().lstrip("./")
+                if cand_rel and ".." not in cand_rel.split("/"):
+                    rel_in_repo = cand_rel
+            else:
+                p_res = p.resolve()
+                if repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
+                    rel_in_repo = p_res.relative_to(repo_root).as_posix()
+                elif (
+                    origin_repo_root is not None
+                    and p_res.is_relative_to(origin_repo_root)
+                    and p_res != origin_repo_root
+                ):
+                    rel_in_repo = p_res.relative_to(origin_repo_root).as_posix()
+
+            # 带显式 @SHA 的指针必须严格从 Git 读取该修订，绝不静默回退到当前工作区文件
+            if explicit_sha:
+                if eff.repo_path is not None and rel_in_repo:
+                    raw_cand = _git_show_optional(eff.repo_path, explicit_sha, rel_in_repo)
+                    if raw_cand is not None:
+                        return raw_cand
+                if p.exists():
+                    p_abs = p.resolve()
+                    search_dir = p_abs if p_abs.is_dir() else p_abs.parent
+                    top_proc = _run_git(search_dir, "rev-parse", "--show-toplevel")
+                    if top_proc.returncode == 0 and top_proc.stdout.strip():
+                        other_repo = Path(top_proc.stdout.strip()).resolve()
+                        if p_abs.is_relative_to(other_repo):
+                            other_rel = p_abs.relative_to(other_repo).as_posix()
+                            raw_cand = _git_show_optional(other_repo, explicit_sha, other_rel)
+                            if raw_cand is not None:
+                                return raw_cand
+                continue
+
+            if git_ref is not None and eff.repo_path is not None and rel_in_repo:
+                raw_cand = _git_show_optional(eff.repo_path, git_ref, rel_in_repo)
+                if raw_cand is not None:
+                    return raw_cand
+            if eff.repo_path is not None and rel_in_repo:
+                repo_file = eff.repo_path / rel_in_repo
+                if repo_file.is_file():
+                    return repo_file.read_text(encoding="utf-8")
+            if p.is_file():
+                return p.read_text(encoding="utf-8")
+
+    missing_loc = (
+        f"{git_ref}:{hit_rel_dir}/{RESULT_MD_FILENAME}"
+        if git_ref is not None and hit_rel_dir
+        else str(brief_dir / RESULT_MD_FILENAME)
+    )
+    raise BriefError(
+        "result_md_not_found",
+        f"未找到 RESULT.md：{missing_loc}",
+        exit_code=3,
+    )
 
 
 def _inspect(args: argparse.Namespace) -> dict | str:
@@ -2039,48 +2166,12 @@ def _inspect(args: argparse.Namespace) -> dict | str:
                 raise BriefError("invalid_result", f"RESULT.json 解析失败：{err}", exit_code=1) from err
         done_exists = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{DONE_FILENAME}") is not None
         if args.full:
-            raw_md = _git_show_optional(eff.repo_path, git_ref, f"{hit_rel_dir}/{RESULT_MD_FILENAME}")
-            if raw_md is not None:
-                return raw_md
-            if result_data:
-                repo_root = eff.repo_path.resolve()
-                recorded_items = list(result_data.get("paths") or [])
-
-                def _full_rank(item: str) -> int:
-                    p_str, _ = _split_path_sha(item)
-                    name = Path(p_str).name
-                    if name == RESULT_MD_FILENAME:
-                        return 0
-                    if name.lower().endswith(".md"):
-                        return 1
-                    return 2
-
-                for item in sorted(recorded_items, key=_full_rank):
-                    p_str, explicit_sha = _split_path_sha(item)
-                    p = Path(p_str).expanduser()
-                    if p.is_absolute():
-                        p_res = p.resolve()
-                        if p_res.is_relative_to(repo_root) and p_res != repo_root:
-                            rel_cand = p_res.relative_to(repo_root).as_posix()
-                            target_ref = explicit_sha or git_ref
-                            raw_cand = _git_show_optional(eff.repo_path, target_ref, rel_cand)
-                            if raw_cand is not None:
-                                return raw_cand
-                        if p.is_file():
-                            return p.read_text(encoding="utf-8")
-                    else:
-                        rel_cand = p.as_posix().lstrip("./")
-                        if rel_cand and ".." not in rel_cand.split("/"):
-                            target_ref = explicit_sha or git_ref
-                            raw_cand = _git_show_optional(eff.repo_path, target_ref, rel_cand)
-                            if raw_cand is not None:
-                                return raw_cand
-                        if p.is_file():
-                            return p.read_text(encoding="utf-8")
-            raise BriefError(
-                "result_md_not_found",
-                f"未找到 RESULT.md：{git_ref}:{hit_rel_dir}/{RESULT_MD_FILENAME}",
-                exit_code=3,
+            return _read_full_result_content(
+                eff,
+                brief_dir=brief_dir,
+                result_data=result_data,
+                git_ref=git_ref,
+                hit_rel_dir=hit_rel_dir,
             )
     else:
         meta_path = brief_dir / META_FILENAME
@@ -2101,21 +2192,11 @@ def _inspect(args: argparse.Namespace) -> dict | str:
 
         done_exists = (brief_dir / DONE_FILENAME).is_file()
         if args.full:
-            candidate = brief_dir / RESULT_MD_FILENAME
-            if not candidate.is_file() and result_data:
-                for item in result_data.get("paths") or []:
-                    p_str, _ = _split_path_sha(item)
-                    p = Path(p_str)
-                    if p.name == RESULT_MD_FILENAME and p.is_file():
-                        candidate = p
-                        break
-            if not candidate.is_file():
-                raise BriefError(
-                    "result_md_not_found",
-                    f"未找到 RESULT.md：{brief_dir / RESULT_MD_FILENAME}",
-                    exit_code=3,
-                )
-            return candidate.read_text(encoding="utf-8")
+            return _read_full_result_content(
+                eff,
+                brief_dir=brief_dir,
+                result_data=result_data,
+            )
 
     meta_paths = list(meta.get("paths") or [])
     result_paths = list((result_data or {}).get("paths") or [])

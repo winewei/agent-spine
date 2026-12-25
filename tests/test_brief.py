@@ -2272,3 +2272,166 @@ def test_synced_mode_rejects_untracked_or_modified_repo_paths(
     )
     assert code == 2
     assert err3["error"] == "unsynced_repo_path"
+
+
+def test_rebase_push_inspect_full_honors_recorded_historical_sha(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """rebase-push 模式下记录 RESULT.md@<old_sha> 后，inspect --full 须读取历史修订而非当前工作区内容。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("host_a",))
+    repo = clones["host_a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    res_file = repo / "RESULT.md"
+    res_file.write_text("OLD RESULT\n", encoding="utf-8")
+    _git(repo, "add", "RESULT.md")
+    _git(repo, "commit", "-m", "add old result")
+    old_sha = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    res_file.write_text("NEW RESULT\n", encoding="utf-8")
+    _git(repo, "add", "RESULT.md")
+    _git(repo, "commit", "-m", "update result")
+    _git(repo, "push", "origin", "main")
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "hist-sha",
+            "--summary",
+            "测试历史 SHA 检视",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "记录历史版本 RESULT.md",
+            "--result-md",
+            f"{res_file}@{old_sha}",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert f"RESULT.md@{old_sha}" in rec_out["paths"]
+
+    code, full_out, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--full",
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_out == "OLD RESULT\n"
+
+
+def test_branch_mr_inspect_full_resolves_committed_result_across_clones(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """branch-mr 下 clone-a 记录仓内已提交 RESULT.md 后，不同路径的 clone-b 仍可通过 inspect --full 读取。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    res_a = repo_a / "RESULT.md"
+    res_a.write_text("Cross-clone result body.\n", encoding="utf-8")
+    _git(repo_a, "add", "RESULT.md")
+    _git(repo_a, "commit", "-m", "commit result file")
+    _git(repo_a, "push", "origin", "main")
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "xclone-full",
+            "--summary",
+            "跨 clone 结果指针测试",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "指向仓内已提交 RESULT.md",
+            "--result-md",
+            str(res_a),
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert "RESULT.md" in rec_out["paths"]
+
+    # 删除 clone-a 路径（模拟完全不同主机看不到 clone-a 绝对路径），仅在 clone-b 上 inspect --full
+    code, full_out, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--full",
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_out == "Cross-clone result body.\n"
