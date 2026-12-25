@@ -783,15 +783,120 @@ def _find_branch_mr_meta(
 ) -> tuple[str, str, str, dict] | None:
     """在 ``branch-mr`` 模式下从远端/本地任务分支定位 ``meta.json``。
 
-    返回 ``(task_branch, git_ref, rel_task_dir, meta_dict)``，未找到返回 ``None``。
+    同时支持裸 ``task_id`` 与仓内显式路径（绝对路径或相对路径，含 ``BRIEF.md`` /
+    ``meta.json`` 或任务目录）。返回 ``(task_branch, git_ref, rel_task_dir, meta_dict)``，
+    未找到返回 ``None``。
     """
     if eff.repo_path is None or eff.sync_mode != "branch-mr":
         return None
     raw = (brief_arg or "").strip()
-    if not raw or os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith((".", "~")):
+    if not raw:
         return None
-    task_id = _validate_bare_task_id(raw)
+
     repo = eff.repo_path
+    repo_root = repo.resolve()
+    is_path_form = (
+        os.sep in raw
+        or (os.altsep is not None and os.altsep in raw)
+        or raw.startswith((".", "~"))
+    )
+
+    if is_path_form:
+        if ".." in raw.replace("\\", "/").split("/"):
+            raise BriefError(
+                "invalid_brief_id",
+                f"--brief 非法路径：{raw!r}",
+                exit_code=2,
+            )
+        p = Path(raw).expanduser()
+        candidate = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
+        if not candidate.is_relative_to(repo_root) or candidate == repo_root:
+            return None
+        rel_path = candidate.relative_to(repo_root).as_posix()
+        rel_parts = [seg for seg in rel_path.split("/") if seg]
+        if not rel_parts:
+            return None
+        if rel_parts[-1] in (BRIEF_FILENAME, META_FILENAME):
+            rel_parts = rel_parts[:-1]
+            if not rel_parts:
+                return None
+        target_rel_dir = "/".join(rel_parts)
+        dir_hint = rel_parts[-1]
+
+        def _branch_rank(br: str) -> tuple[int, int, str]:
+            br_tail = br.rsplit("/", 1)[-1]
+            if br_tail == dir_hint or (br_tail and br_tail in dir_hint):
+                tier = 0 if br.startswith(f"task/{eff.host}/") else 1
+                return (tier, 0, br)
+            return (2, 0 if br.startswith(f"task/{eff.host}/") else 1, br)
+
+        remote_branches: list[str] = []
+        ls_rem = _run_git(repo, "ls-remote", "--heads", eff.remote, "task/*/*")
+        if ls_rem.returncode == 0:
+            for line in ls_rem.stdout.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                    remote_branches.append(parts[1][len("refs/heads/") :])
+        remote_branches.sort(key=_branch_rank)
+
+        local_branches: list[str] = []
+        ls_loc = _run_git(
+            repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/task/*/*"
+        )
+        if ls_loc.returncode == 0:
+            local_branches = sorted(
+                (ln.strip() for ln in ls_loc.stdout.splitlines() if ln.strip()),
+                key=_branch_rank,
+            )
+
+        meta_rel = f"{target_rel_dir}/{META_FILENAME}"
+        checked_refs: set[str] = set()
+
+        def _try_ref(br: str, ref: str) -> tuple[str, str, str, dict] | None:
+            show_proc = _run_git(repo, "show", f"{ref}:{meta_rel}")
+            if show_proc.returncode != 0:
+                return None
+            try:
+                meta = json.loads(show_proc.stdout)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(meta, dict):
+                return None
+            return br, ref, target_rel_dir, meta
+
+        # 优先检查本地匹配分支与远端匹配分支，避免不必要 fetch
+        for br in local_branches:
+            if _branch_rank(br)[0] <= 1 and br not in checked_refs:
+                checked_refs.add(br)
+                hit = _try_ref(br, br)
+                if hit is not None:
+                    return hit
+        for br in remote_branches:
+            if _branch_rank(br)[0] <= 1:
+                if _fetch_remote_branch(repo, eff.remote, br):
+                    ref = f"{eff.remote}/{br}"
+                    if ref not in checked_refs:
+                        checked_refs.add(ref)
+                        hit = _try_ref(br, ref)
+                        if hit is not None:
+                            return hit
+        for br in local_branches:
+            if br not in checked_refs:
+                checked_refs.add(br)
+                hit = _try_ref(br, br)
+                if hit is not None:
+                    return hit
+        for br in remote_branches:
+            if _fetch_remote_branch(repo, eff.remote, br):
+                ref = f"{eff.remote}/{br}"
+                if ref not in checked_refs:
+                    checked_refs.add(ref)
+                    hit = _try_ref(br, ref)
+                    if hit is not None:
+                        return hit
+        return None
+
+    task_id = _validate_bare_task_id(raw)
     preferred = f"task/{eff.host}/{task_id}"
 
     candidates: list[tuple[str, str]] = []
@@ -982,6 +1087,11 @@ def _validate_cross_host_shared_paths(raw_paths: list[str]) -> tuple[list[str], 
             cat_proc = _run_git(repo_root, "rev-parse", "--verify", f"{sha}^{{commit}}")
             if cat_proc.returncode != 0:
                 errors.append(f"{raw}: commit SHA {sha} 不存在")
+                updated.append(str(candidate_abs))
+                continue
+            obj_proc = _run_git(repo_root, "cat-file", "-e", f"{sha}:{rel}")
+            if obj_proc.returncode != 0:
+                errors.append(f"{raw}: 文件 {rel} 在提交 {sha} 中不存在")
                 updated.append(str(candidate_abs))
                 continue
         else:

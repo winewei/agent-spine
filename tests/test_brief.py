@@ -1464,3 +1464,194 @@ def test_rebase_push_verify_failed_syncs_and_clears_done_across_hosts(
     assert insp_a["status"] == "VERIFY_FAILED"
     assert insp_a["done"] is False
     assert insp_a["verify_rc"] == 9
+
+
+# ============================================================
+# 11. PR #28 第 2 轮 P2 回归测试
+# ============================================================
+
+
+def test_branch_mr_accepts_explicit_pack_paths_and_rejects_unrelated(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("node-a",))
+    repo = clones["node-a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "mr-explicit-paths",
+            "--summary",
+            "branch-mr 显式路径回查与记录",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "node-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+    brief_dir = Path(pack_out["brief_dir"])
+    brief_path = Path(pack_out["brief_path"])
+    meta_path = Path(pack_out["meta_json_path"])
+    rel_brief = brief_path.relative_to(repo.resolve()).as_posix()
+
+    for arg in (str(brief_dir), str(brief_path), str(meta_path), rel_brief):
+        code, insp = _run_json(
+            [
+                "brief",
+                "inspect",
+                "--brief",
+                arg,
+                "--repo-path",
+                str(repo),
+                "--sync-mode",
+                "branch-mr",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0, f"inspect failed for {arg}: {insp}"
+        assert insp["brief_id"] == pack_out["brief_id"]
+
+    for idx, arg in enumerate((str(brief_dir), str(brief_path), str(meta_path), rel_brief)):
+        code, rec = _run_json(
+            [
+                "brief",
+                "record",
+                "--brief",
+                arg,
+                "--status",
+                "DONE",
+                "--summary",
+                f"update-{idx}",
+                "--repo-path",
+                str(repo),
+                "--host",
+                "node-a",
+                "--sync-mode",
+                "branch-mr",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0, f"record failed for {arg}: {rec}"
+        assert rec["synced"] is True
+        assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+    code, insp_done = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            rel_brief,
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_done["status"] == "DONE"
+    assert insp_done["summary"] == "update-3"
+
+    # 无关文件（README.md）仍被拒绝
+    code, err = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            str(repo / "README.md"),
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "invalid_brief_path"
+
+
+def test_cross_host_explicit_sha_must_contain_file(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("shared",))
+    shared_repo = clones["shared"]
+    early_sha = _git(shared_repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    new_file = shared_repo / "new_file.md"
+    new_file.write_text("# Created later\n", encoding="utf-8")
+    _git(shared_repo, "add", "new_file.md")
+    _git(shared_repo, "commit", "-m", "add new_file")
+    _git(shared_repo, "push", "origin", "main")
+    containing_sha = _git(shared_repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    mesh = tmp_path / "mesh.json"
+    mesh.write_text(
+        json.dumps(
+            {
+                "environmentId": "env-a",
+                "threads": {"remote-worker": {"threadId": "t-1", "environmentId": "env-b"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 传创建前的已推送旧 SHA -> 必须拒绝 exit 2
+    code, err = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "old-sha",
+            "--summary",
+            "旧 SHA 不含该文件",
+            "--to",
+            "remote-worker",
+            "--mesh-file",
+            str(mesh),
+            "--path",
+            f"{new_file}@{early_sha}",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "cross_host_path_not_synced"
+    assert "不存在" in err["message"]
+
+    # 改传包含该文件的已推送 SHA -> 通过 exit 0
+    code, ok_out = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "good-sha",
+            "--summary",
+            "新 SHA 包含该文件",
+            "--to",
+            "remote-worker",
+            "--mesh-file",
+            str(mesh),
+            "--path",
+            f"{new_file}@{containing_sha}",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert ok_out["cross_host"] is True
+    assert any(p.endswith(f"@{containing_sha}") for p in ok_out["paths"])
