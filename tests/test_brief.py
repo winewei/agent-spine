@@ -2903,3 +2903,84 @@ def test_local_mode_relative_revision_result_md_inspect_full(
     )
     assert code == 0
     assert full_out == "LOCAL OLD REV\n"
+
+
+def test_branch_mr_single_branch_clone_fetches_task_ref(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """git clone --single-branch -b main 克隆仓在 branch-mr 下应能显式更新远端 tracking ref 并完成 inspect/record。"""
+    bare, clones = _init_bare_and_clones(tmp_path, ("normal",))
+    repo_normal = clones["normal"]
+    repo_single = tmp_path / "single_clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--single-branch", "-b", "main", str(bare), str(repo_single)],
+        check=True,
+    )
+    _git(repo_single, "config", "user.email", "test@local")
+    _git(repo_single, "config", "user.name", "Test")
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "single-br",
+            "--summary",
+            "测试 single-branch 克隆读取任务分支",
+            "--body",
+            "正文",
+            "--repo-path",
+            str(repo_normal),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    # single-branch 克隆默认 refspec 不含 task/*，inspect 与 record 仍须成功
+    code, insp_out = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--repo-path",
+            str(repo_single),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["brief_id"] == bid
+    assert insp_out["status"] == "PENDING"
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "single-branch 克隆完成记录",
+            "--repo-path",
+            str(repo_single),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["status"] == "DONE"

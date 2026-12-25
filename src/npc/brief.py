@@ -333,8 +333,9 @@ def _local_branch_exists(repo: Path, branch: str) -> bool:
 
 
 def _fetch_remote_branch(repo: Path, remote: str, branch: str) -> bool:
-    """拉取远端分支；返回远端分支是否存在。若远端本身不可用则抛 BriefError。"""
-    proc = _run_git(repo, "fetch", remote, branch)
+    """拉取远端分支并显式更新 tracking ref（兼容 ``--single-branch`` clone）；返回远端分支是否存在。"""
+    refspec = f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+    proc = _run_git(repo, "fetch", remote, refspec)
     if proc.returncode == 0:
         return True
     if _remote_exists(repo, remote) and _is_missing_remote_ref_error(proc.stderr):
