@@ -1636,11 +1636,13 @@ def _normalize_synced_repo_path_entries(
     seen_keys: set[tuple[str, str | None]] = set()
     for p_str, explicit_sha in raw_entries:
         norm_p = p_str
-        if repo_root is not None:
-            p = Path(p_str).expanduser()
-            p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
-            if p_res.is_relative_to(repo_root) and p_res != repo_root:
-                norm_p = p_res.relative_to(repo_root).as_posix()
+        p = Path(p_str).expanduser()
+        p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
+        if repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
+            norm_p = p_res.relative_to(repo_root).as_posix()
+        elif explicit_sha is not None and not p.is_absolute():
+            if p_res.exists() or p_res.parent.is_dir():
+                norm_p = str(p_res)
         key = (norm_p, explicit_sha)
         if key in seen_keys:
             continue
@@ -2199,17 +2201,20 @@ def _read_full_result_content(
                     raw_cand = _git_show_optional(eff.repo_path, explicit_sha, rel_in_repo)
                     if raw_cand is not None:
                         return raw_cand
-                if p.is_absolute() and p.exists():
+                if p.is_absolute():
                     p_abs = p.resolve()
                     search_dir = p_abs if p_abs.is_dir() else p_abs.parent
-                    top_proc = _run_git(search_dir, "rev-parse", "--show-toplevel")
-                    if top_proc.returncode == 0 and top_proc.stdout.strip():
-                        other_repo = Path(top_proc.stdout.strip()).resolve()
-                        if p_abs.is_relative_to(other_repo):
-                            other_rel = p_abs.relative_to(other_repo).as_posix()
-                            raw_cand = _git_show_optional(other_repo, explicit_sha, other_rel)
-                            if raw_cand is not None:
-                                return raw_cand
+                    while not search_dir.is_dir() and search_dir != search_dir.parent:
+                        search_dir = search_dir.parent
+                    if search_dir.is_dir():
+                        top_proc = _run_git(search_dir, "rev-parse", "--show-toplevel")
+                        if top_proc.returncode == 0 and top_proc.stdout.strip():
+                            other_repo = Path(top_proc.stdout.strip()).resolve()
+                            if p_abs.is_relative_to(other_repo):
+                                other_rel = p_abs.relative_to(other_repo).as_posix()
+                                raw_cand = _git_show_optional(other_repo, explicit_sha, other_rel)
+                                if raw_cand is not None:
+                                    return raw_cand
                 continue
 
             if git_ref is not None and eff.repo_path is not None and rel_in_repo:

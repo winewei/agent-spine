@@ -2829,3 +2829,77 @@ def test_branch_mr_verify_ignores_uncommitted_repo_edits(
     assert rec_out["verify_rc"] == 9
     # 且用户的未提交修改仍完好保留
     assert "sys.exit(0)" in check_py.read_text(encoding="utf-8")
+
+
+def test_local_mode_relative_revision_result_md_inspect_full(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """无 repo_path 的本地模式下，传相对路径 RESULT.md@<sha> 记录后，跨目录 inspect --full 仍能读取对应历史修订。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("local_repo",))
+    repo = clones["local_repo"]
+    tlog = str(tmp_path / "log")
+
+    res_file = repo / "RESULT.md"
+    res_file.write_text("LOCAL OLD REV\n", encoding="utf-8")
+    _git(repo, "add", "RESULT.md")
+    _git(repo, "commit", "-m", "old local rev")
+    old_sha = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    res_file.write_text("LOCAL NEW REV\n", encoding="utf-8")
+    _git(repo, "add", "RESULT.md")
+    _git(repo, "commit", "-m", "new local rev")
+
+    monkeypatch.chdir(repo)
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "pack",
+            "--slug",
+            "loc-rel-sha",
+            "--summary",
+            "本地相对路径带 SHA 测试",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "相对路径记录旧修订",
+            "--result-md",
+            f"RESULT.md@{old_sha}",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 切到无关目录再 inspect --full，须精确读出 old_sha 修订内容
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    monkeypatch.chdir(other_dir)
+    code, full_out, _ = _run_cli(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+            "--full",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_out == "LOCAL OLD REV\n"
