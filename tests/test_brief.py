@@ -1984,3 +1984,158 @@ def test_branch_mr_inspect_full_follows_external_result_md_pointer(
     )
     assert code == 0
     assert "Pointer content works." in full_out
+
+
+def test_record_verify_timeout_kills_child_tree(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """verify_cmd 超时或结束时须整组 SIGKILL 回收派生子进程树，避免超时后仍改写工作区。"""
+    import os
+    import shlex
+    import sys
+    import time
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    marker = work / "leaked.txt"
+    pidfile = work / "child.pid"
+    child_script = work / "child.py"
+    child_script.write_text(
+        "import pathlib, time\n"
+        "time.sleep(1.2)\n"
+        f"pathlib.Path({str(marker)!r}).write_text('leaked', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    script = work / "spawn_child.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        f"p = subprocess.Popen([sys.executable, {str(child_script)!r}])\n"
+        f"open({str(pidfile)!r}, 'w').write(str(p.pid))\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "pack",
+            "--slug",
+            "proc-tree",
+            "--summary",
+            "验证子进程树超时回收",
+            "--verify",
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            str(tmp_path / "log"),
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "超时应整组回收",
+            "--verify-timeout",
+            "1",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert rec_out["error"] == "verify_failed"
+    assert rec_out["verify_rc"] == 124
+
+    # 等待超过子进程写入窗口，确认已被 SIGKILL 且未污染工作区
+    time.sleep(1.5)
+    assert not marker.exists()
+    if pidfile.is_file():
+        child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+
+def test_pack_slug_and_from_consecutive_dots_consistent(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """--slug 含 '..' 应在 pack 阶段拒绝；--from 含 '..' 应清洗为合法 ID 且可正常 record/inspect。"""
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    tlog = str(tmp_path / "log")
+
+    code, err = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "pack",
+            "--slug",
+            "version..fix",
+            "--summary",
+            "含连续点的 slug",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "invalid_slug"
+
+    code, pack_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "pack",
+            "--slug",
+            "clean-slug",
+            "--from",
+            "agent..v2",
+            "--summary",
+            "from 含连续点应清洗",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = pack_out["brief_id"]
+    assert ".." not in bid
+
+    code, rec_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "可正常回写",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["status"] == "DONE"
+
+    code, insp_out = _run_json(
+        [
+            "--task-log-dir",
+            tlog,
+            "brief",
+            "inspect",
+            "--brief",
+            bid,
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_out["status"] == "DONE"

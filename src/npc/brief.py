@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -106,15 +107,16 @@ def _sanitize_token(raw: str | None, fallback: str = "local") -> str:
     text = (raw or "").strip().lower()
     if not text:
         return fallback
-    cleaned = _HOST_CLEAN_RE.sub("-", text).strip("._-")
+    cleaned = _HOST_CLEAN_RE.sub("-", text)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip("._-")
     return cleaned or fallback
 
 
 def _validate_slug(slug: str) -> str:
-    if not slug or slug in (".", "..") or not _SLUG_RE.match(slug):
+    if not slug or slug in (".", "..") or ".." in slug or not _SLUG_RE.match(slug):
         raise BriefError(
             "invalid_slug",
-            f"--slug 非法：{slug!r}（需匹配 ^[A-Za-z0-9._-]{{1,64}}$ 且不得为 '.' 或 '..'）",
+            f"--slug 非法：{slug!r}（需匹配 ^[A-Za-z0-9._-]{{1,64}}$ 且不得包含 '..' 或为 '.'）",
             exit_code=2,
         )
     return slug
@@ -1577,31 +1579,89 @@ def _build_callback_message(
     return "\n".join(lines)
 
 
-def _execute_verify_cmd(
-    verify_cmd: str, verify_cwd: Path, timeout: int
-) -> tuple[int, str]:
-    """以 ``shlex.split`` + ``shell=False`` 执行 ``verify_cmd``，返回 ``(rc, log_text)``。"""
+def _run_verify_in_group(
+    argv: list[str], cwd: Path, timeout: int
+) -> tuple[int, str, str, bool]:
+    """在独立进程组运行验证命令，结束或超时后整组 SIGKILL 回收子进程树。"""
+    if hasattr(os, "waitid") and hasattr(os, "killpg"):
+        from . import verify as _verify
+
+        proc, timed_out = _verify.run_in_group(argv, cwd, float(timeout))
+        rc = _verify.TEST_TIMEOUT_RETURNCODE if timed_out else proc.returncode
+        return rc, proc.stdout, proc.stderr, timed_out
+
+    if hasattr(os, "killpg"):
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.Popen(
+                argv,
+                shell=False,
+                cwd=cwd,
+                stdout=out,
+                stderr=err,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            timed_out = False
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                rc = proc.wait()
+            out.seek(0)
+            err.seek(0)
+            stdout = out.read().decode("utf-8", "replace")
+            stderr = err.read().decode("utf-8", "replace")
+        return (124 if timed_out else rc), stdout, stderr, timed_out
+
     try:
-        argv = shlex.split(verify_cmd)
-        if not argv:
-            raise ValueError("verify_cmd 为空")
         proc = subprocess.run(
             argv,
             shell=False,
-            cwd=verify_cwd,
+            cwd=cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
         )
-        verify_rc = proc.returncode
-        verify_log_text = (
-            f"$ {verify_cmd}\n"
-            f"cwd: {verify_cwd}\n"
-            f"rc: {verify_rc}\n"
-            f"\n--- stdout ---\n{proc.stdout}\n"
-            f"\n--- stderr ---\n{proc.stderr}\n"
+        return proc.returncode, proc.stdout, proc.stderr, False
+    except subprocess.TimeoutExpired as e:
+        stdout_s = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        stderr_s = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return 124, stdout_s, stderr_s, True
+
+
+def _execute_verify_cmd(
+    verify_cmd: str, verify_cwd: Path, timeout: int
+) -> tuple[int, str]:
+    """以 ``shlex.split`` + ``shell=False`` 在独立进程组执行 ``verify_cmd``，返回 ``(rc, log_text)``。"""
+    try:
+        argv = shlex.split(verify_cmd)
+        if not argv:
+            raise ValueError("verify_cmd 为空")
+        verify_rc, stdout_s, stderr_s, timed_out = _run_verify_in_group(
+            argv, verify_cwd, timeout
         )
+        if timed_out:
+            verify_log_text = (
+                f"$ {verify_cmd}\n"
+                f"cwd: {verify_cwd}\n"
+                f"rc: {verify_rc} (timeout after {timeout}s; process group killed)\n"
+                f"\n--- stdout ---\n{stdout_s}\n"
+                f"\n--- stderr ---\n{stderr_s}\n"
+            )
+        else:
+            verify_log_text = (
+                f"$ {verify_cmd}\n"
+                f"cwd: {verify_cwd}\n"
+                f"rc: {verify_rc}\n"
+                f"\n--- stdout ---\n{stdout_s}\n"
+                f"\n--- stderr ---\n{stderr_s}\n"
+            )
     except ValueError as e:
         verify_rc = 2
         verify_log_text = (
@@ -1615,17 +1675,6 @@ def _execute_verify_cmd(
             f"$ {verify_cmd}\n"
             f"cwd: {verify_cwd}\n"
             f"rc: {verify_rc} (exec error: {e})\n"
-        )
-    except subprocess.TimeoutExpired as e:
-        verify_rc = 124
-        stdout_s = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        stderr_s = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-        verify_log_text = (
-            f"$ {verify_cmd}\n"
-            f"cwd: {verify_cwd}\n"
-            f"rc: {verify_rc} (timeout after {timeout}s)\n"
-            f"\n--- stdout ---\n{stdout_s}\n"
-            f"\n--- stderr ---\n{stderr_s}\n"
         )
     return verify_rc, verify_log_text
 
