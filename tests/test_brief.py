@@ -2055,13 +2055,34 @@ def test_record_verify_timeout_kills_child_tree(
     assert rec_out["error"] == "verify_failed"
     assert rec_out["verify_rc"] == 124
 
-    # 等待超过子进程写入窗口，确认已被 SIGKILL 且未污染工作区
+    # 等待超过子进程写入窗口，确认已被 SIGKILL（允许容器内 PID 1 未回收的 Z 态僵尸）且未污染工作区
     time.sleep(1.5)
     assert not marker.exists()
     if pidfile.is_file():
         child_pid = int(pidfile.read_text(encoding="utf-8").strip())
-        with pytest.raises(ProcessLookupError):
+        alive = True
+        try:
             os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+        if alive:
+            proc_stat = Path(f"/proc/{child_pid}/stat")
+            if proc_stat.is_file():
+                stat_text = proc_stat.read_text(encoding="utf-8", errors="replace")
+                rparen = stat_text.rfind(")")
+                state = stat_text[rparen + 2 : rparen + 3] if rparen != -1 else ""
+                if state == "Z":
+                    alive = False
+            else:
+                ps_out = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(child_pid)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ps_out.returncode != 0 or ps_out.stdout.strip().startswith("Z"):
+                    alive = False
+        assert not alive, f"child process {child_pid} still running after verify timeout"
 
 
 def test_pack_slug_and_from_consecutive_dots_consistent(
@@ -2139,3 +2160,115 @@ def test_pack_slug_and_from_consecutive_dots_consistent(
     )
     assert code == 0
     assert insp_out["status"] == "DONE"
+
+
+def test_synced_mode_rejects_untracked_or_modified_repo_paths(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """rebase-push / branch-mr 模式下，同步仓内未提交或已修改的 --path 不得被标注为 @sync_commit 发布。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("host_a",))
+    repo = clones["host_a"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 1. 未跟踪文件在 repo 内 -> pack 必须拒绝 exit 2
+    untracked = repo / "instructions.md"
+    untracked.write_text("# Untracked\n", encoding="utf-8")
+    code, err = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "untracked-ref",
+            "--summary",
+            "仓内未跟踪文件不能发同步指针",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+            "--path",
+            str(untracked),
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "unsynced_repo_path"
+
+    # 2. 已跟踪但存在未提交修改的文件 -> pack 必须拒绝 exit 2
+    readme = repo / "README.md"
+    orig_readme = readme.read_text(encoding="utf-8")
+    readme.write_text(orig_readme + "\ndirty line\n", encoding="utf-8")
+    code, err2 = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "dirty-ref",
+            "--summary",
+            "仓内脏文件不能发同步指针",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+            "--path",
+            str(readme),
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err2["error"] == "unsynced_repo_path"
+
+    # 恢复 README 干净 -> pack 通过
+    readme.write_text(orig_readme, encoding="utf-8")
+    code, ok_pack = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "clean-ref",
+            "--summary",
+            "仓内干净已提交文件允许发同步指针",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+            "--path",
+            str(readme),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    bid = ok_pack["brief_id"]
+    assert f"README.md@{ok_pack['sync_commit']}" in ok_pack["spawn_message"]
+
+    # 3. record 传入仓内未跟踪文件 -> 同样拒绝 exit 2
+    code, err3 = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            bid,
+            "--status",
+            "DONE",
+            "--summary",
+            "record 也不允许发未提交仓内指针",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+            "--path",
+            str(untracked),
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err3["error"] == "unsynced_repo_path"

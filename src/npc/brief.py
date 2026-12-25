@@ -1304,6 +1304,64 @@ def _build_spawn_message(
     return "\n".join(lines)
 
 
+def _validate_synced_repo_paths(
+    eff: EffectiveBriefConfig,
+    raw_paths: list[str],
+    *,
+    brief_dir: Path,
+) -> None:
+    """在同步模式下校验位于 ``repo_path`` 内（任务目录外）的 ``--path`` 均已干净提交到当前修订。
+
+    避免 ``_build_spawn_message`` / ``_build_callback_message`` 将未跟踪或已修改的仓内文件
+    错误标注为 ``rel@<sync_commit>`` 对外发布。
+    """
+    if eff.sync_mode == "none" or eff.repo_path is None or not raw_paths:
+        return
+    repo_root = eff.repo_path.resolve()
+    brief_root = brief_dir.resolve()
+    errors: list[str] = []
+
+    for item in raw_paths:
+        p_str, explicit_sha = _split_path_sha(item)
+        p = Path(p_str).expanduser()
+        p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
+        if not p_res.is_relative_to(repo_root) or p_res == repo_root:
+            continue
+        if p_res.is_relative_to(brief_root):
+            continue
+
+        rel = p_res.relative_to(repo_root).as_posix()
+        if explicit_sha:
+            cat_proc = _run_git(repo_root, "cat-file", "-e", f"{explicit_sha}:{rel}")
+            if cat_proc.returncode != 0:
+                errors.append(f"{rel}@{explicit_sha}: 文件在该提交中不存在")
+                continue
+            anc_proc = _run_git(repo_root, "merge-base", "--is-ancestor", explicit_sha, "HEAD")
+            if anc_proc.returncode != 0:
+                errors.append(f"{rel}@{explicit_sha}: 提交不在当前同步历史中")
+                continue
+            continue
+
+        if not p_res.exists():
+            errors.append(f"{rel}: 文件不存在")
+            continue
+        head_proc = _run_git(repo_root, "cat-file", "-e", f"HEAD:{rel}")
+        if head_proc.returncode != 0:
+            errors.append(f"{rel}: 未提交到当前同步分支，无法标注同步 SHA")
+            continue
+        st_proc = _run_git(repo_root, "status", "--porcelain", "--", rel)
+        if st_proc.stdout.strip():
+            errors.append(f"{rel}: 存在未提交修改，无法标注同步 SHA")
+            continue
+
+    if errors:
+        raise BriefError(
+            "unsynced_repo_path",
+            f"同步仓内 --path 校验失败：{'；'.join(errors)}",
+            exit_code=2,
+        )
+
+
 def _pack(args: argparse.Namespace) -> dict:
     slug = _validate_slug(args.slug)
     summary = (_arg_opt(args, "summary") or _arg_opt(args, "goal") or "").strip()
@@ -1386,6 +1444,7 @@ def _pack(args: argparse.Namespace) -> dict:
 
     def _write_pack_files() -> None:
         nonlocal exp_injected, exp_skipped, brief_path, brief_sha256, final_paths
+        _validate_synced_repo_paths(eff, raw_paths, brief_dir=brief_dir)
         brief_dir.mkdir(parents=True, exist_ok=True)
         final_paths = list(raw_paths)
 
@@ -1827,6 +1886,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
 
         def _write_branch_mr() -> None:
             nonlocal verify_rc, verify_log_path, verify_log_text, verify_failed
+            _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
             if should_verify and verify_cmd:
                 verify_rc, verify_log_text = _execute_verify_cmd(
                     verify_cmd, verify_cwd, args.verify_timeout
@@ -1854,6 +1914,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         if eff.repo_path is not None:
             sync_hint = _sync_hint(eff.repo_path, eff.remote, task_branch)
     else:
+        _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
         if should_verify and verify_cmd:
             verify_rc, verify_log_text = _execute_verify_cmd(
                 verify_cmd, verify_cwd, args.verify_timeout
