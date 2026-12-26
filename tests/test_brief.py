@@ -4519,3 +4519,137 @@ def test_verify_cmd_rejects_bare_shell_operators(tmp_path: Path, monkeypatch, ca
     assert code == 0 and r3["verify_rc"] == 0
 
 
+def test_late_brief_record_does_not_overwrite_invalidated_node(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    goal_root = tmp_path / "goals"
+    log_dir = tmp_path / "log"
+
+    dag = [
+        {"id": "old-step", "kind": "execute", "title": "旧步骤"},
+        {"id": "old-down", "kind": "execute", "title": "旧下游", "depends_on": ["old-step"]},
+    ]
+    code, _ = _run_json(
+        [
+            "goal", "init", "--local-dir", str(goal_root), "--project", "inv-proj",
+            "--intent", "防止迟到回写覆盖作废节点",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, p1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "late-done", "--summary", "旧步骤任务",
+            "--project", "inv-proj", "--node", "old-step", "--local-goal-dir", str(goal_root),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, p2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "late-blk", "--summary", "另一旧步骤任务",
+            "--project", "inv-proj", "--node", "old-step", "--local-goal-dir", str(goal_root),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 主会话作废 old-step
+    code, _ = _run_json(
+        [
+            "goal", "dag", "--local-dir", str(goal_root), "--project", "inv-proj",
+            "--invalidate", "old-step",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 迟到的 DONE 不得把 invalidated 改回 done，old-down 绝不能进入 ready
+    code, r_done = _run_json(
+        [
+            "brief", "record", "--brief", p1["brief_path"], "--status", "DONE",
+            "--summary", "迟到完成", "--fact", "旧路径记录事实",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r_done["goal_synced"] is True and r_done["node_status"] == "invalidated"
+
+    # 迟到的 BLOCKED + --fact 不得覆盖 invalidated，也不得产生过期 drift_check
+    code, r_blk = _run_json(
+        [
+            "brief", "record", "--brief", p2["brief_path"], "--status", "BLOCKED",
+            "--summary", "迟到阻塞", "--fact", "过期反证",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r_blk["goal_synced"] is True and r_blk["node_status"] == "invalidated"
+    assert "drift_signal_id" not in r_blk
+
+    code, st = _run_json(
+        ["goal", "status", "--local-dir", str(goal_root), "--project", "inv-proj", "--include-memory"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert next(n for n in st["nodes"] if n["id"] == "old-step")["status"] == "invalidated"
+    assert "old-down" not in st["ready"]
+    assert st["unconsumed_signals"] == []
+    assert "旧路径记录事实" in st["live_memory"]
+    assert "过期反证" in st["live_memory"]
+
+
+def test_brief_pack_failure_leaves_goal_node_pending(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    goal_root = tmp_path / "goals"
+    log_dir = tmp_path / "log"
+
+    dag = [{"id": "step-1", "kind": "execute", "title": "待执行节点"}]
+    code, _ = _run_json(
+        [
+            "goal", "init", "--local-dir", str(goal_root), "--project", "pend-proj",
+            "--intent", "pack 失败不得激活节点",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 1. 不存在的 --mesh-file 导致 pack 在预检后失败
+    code, err1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bad-mesh", "--summary", "失败打包",
+            "--project", "pend-proj", "--node", "step-1", "--local-goal-dir", str(goal_root),
+            "--to", "foo", "--mesh-file", str(tmp_path / "nonexistent" / "mesh.json"),
+        ],
+        capsys=capsys,
+    )
+    assert code == 2 and err1["error"] == "invalid_mesh_file"
+
+    # 2. 不存在的 --body-file 导致 pack 失败
+    code, err2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bad-body", "--summary", "缺正文文件",
+            "--project", "pend-proj", "--node", "step-1", "--local-goal-dir", str(goal_root),
+            "--body-file", str(tmp_path / "missing-body.md"),
+        ],
+        capsys=capsys,
+    )
+    assert code == 3 and err2["error"] == "body_file_not_found"
+
+    code, st = _run_json(
+        ["goal", "status", "--local-dir", str(goal_root), "--project", "pend-proj"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert next(n for n in st["nodes"] if n["id"] == "step-1")["status"] == "pending"
+    assert st["ready"] == ["step-1"]
+
+

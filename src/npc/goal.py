@@ -655,34 +655,26 @@ def prepare_brief_goal(
     *,
     node_id: str | None = None,
 ) -> dict:
-    """为 brief pack 读取项目目标上下文、检查 hard_hold，并在指定 node_id 时校验且置为 active。"""
-    with store.lock("brief-pack"):
-        ctx = load_goal_context(store, project)
-        if ctx["next_action"] == "hold":
-            raise GoalError(
-                "goal_on_hold",
-                f"项目 {project} 当前处于 hard_hold 暂停状态，请先由人工处理后再派发新任务",
-                1,
-            )
-        target: dict | None = None
-        activated = False
-        if node_id:
-            nodes = ctx["nodes"]
-            target = next((n for n in nodes if n.get("id") == node_id), None)
-            if target is None:
-                raise GoalError("node_not_found", f"节点不存在：{node_id}", 3)
-            if target.get("status") == "pending":
-                target["status"] = "active"
-                _write_dag(store, nodes)
-                activated = True
-        return {
-            **ctx,
-            "node": target,
-            "activated": activated,
-        }
+    """为 brief pack 做只读预检：读取目标上下文、拦截 hard_hold 并校验节点存在（不修改 dag.json）。"""
+    ctx = load_goal_context(store, project)
+    if ctx["next_action"] == "hold":
+        raise GoalError(
+            "goal_on_hold",
+            f"项目 {project} 当前处于 hard_hold 暂停状态，请先由人工处理后再派发新任务",
+            1,
+        )
+    target: dict | None = None
+    if node_id:
+        target = next((n for n in ctx["nodes"] if n.get("id") == node_id), None)
+        if target is None:
+            raise GoalError("node_not_found", f"节点不存在：{node_id}", 3)
+    return {
+        **ctx,
+        "node": target,
+    }
 
 
-def mark_node_active(store: LocalStore | VikingStore, project: str, node_id: str) -> dict:
+def activate_brief_goal_node(store: LocalStore | VikingStore, project: str, node_id: str) -> dict:
     """校验节点存在，并在原状态为 pending 时更新为 active（加锁执行）。"""
     with store.lock("brief-pack"):
         goal = _require_goal(store, project)
@@ -700,6 +692,11 @@ def mark_node_active(store: LocalStore | VikingStore, project: str, node_id: str
             "node": target,
             "activated": changed,
         }
+
+
+def mark_node_active(store: LocalStore | VikingStore, project: str, node_id: str) -> dict:
+    """兼容别名：将仍为 pending 的节点更新为 active。"""
+    return activate_brief_goal_node(store, project, node_id)
 
 
 def sync_from_brief_record(
@@ -729,25 +726,31 @@ def sync_from_brief_record(
             )
 
         updated_node_status: str | None = None
+        node_invalidated = False
         if node_id:
             nodes = _load_dag_nodes(store)
             target = next((n for n in nodes if n.get("id") == node_id), None)
             if target is not None:
-                mapped = (
-                    "done"
-                    if status == "DONE"
-                    else "blocked"
-                    if status in ("BLOCKED", "FAILED", "NEED_HUMAN")
-                    else None
-                )
-                if mapped is not None and target.get("status") != mapped:
-                    target["status"] = mapped
-                    _write_dag(store, nodes)
-                updated_node_status = target.get("status")
+                if target.get("status") == "invalidated":
+                    # 已被主会话作废的节点不再被迟到的子代理回写覆盖，避免误放行下游依赖
+                    node_invalidated = True
+                    updated_node_status = "invalidated"
+                else:
+                    mapped = (
+                        "done"
+                        if status == "DONE"
+                        else "blocked"
+                        if status in ("BLOCKED", "FAILED", "NEED_HUMAN")
+                        else None
+                    )
+                    if mapped is not None and target.get("status") != mapped:
+                        target["status"] = mapped
+                        _write_dag(store, nodes)
+                    updated_node_status = target.get("status")
 
         drift_signal_id: str | None = None
         drift_deduped: bool | None = None
-        if status == "BLOCKED" and clean_facts:
+        if status == "BLOCKED" and clean_facts and not node_invalidated:
             dedupe_key = f"brief-blocked-{brief_id}"
             existing = next(
                 (s for s in _load_signals(store) if s.get("dedupe_key") == dedupe_key),

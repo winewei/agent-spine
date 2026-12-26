@@ -1675,6 +1675,7 @@ def _pack(args: argparse.Namespace) -> dict:
     )
     packed_goal_rev: int | None = None
     goal_header_md: str = ""
+    goal_store: _goal.LocalStore | _goal.VikingStore | None = None
     if project:
         try:
             proj_name, goal_store = _goal.open_store(
@@ -1850,6 +1851,13 @@ def _pack(args: argparse.Namespace) -> dict:
             sync_hint = _sync_hint(eff.repo_path, eff.remote, planned_sync_branch)
     else:
         _write_pack_files()
+
+    # 仅在全部校验、文件写入与必要的同步完成后，才将 pending 节点置为 active
+    if project and node_id and goal_store is not None:
+        try:
+            _goal.activate_brief_goal_node(goal_store, project, node_id)
+        except _goal.GoalError as e:
+            raise BriefError(e.code, e.message, exit_code=e.exit_code) from e
 
     pointer = _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_path, sync_info["sync_commit"])
 
