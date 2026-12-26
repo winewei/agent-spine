@@ -4739,3 +4739,51 @@ def test_brief_pack_persists_non_secret_goal_config_for_record(tmp_path: Path, m
         thread_a.join(timeout=2)
 
 
+def test_brief_pack_persists_resolved_relative_local_goal_dir_env(tmp_path: Path, monkeypatch, capsys):
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    log_dir = tmp_path / "log"
+    monkeypatch.setenv("NPC_GOAL_LOCAL_DIR", "./goals")
+    monkeypatch.chdir(dir_a)
+
+    dag = [{"id": "step-rel", "kind": "execute", "title": "相对路径目标"}]
+    code, _ = _run_json(
+        [
+            "goal", "init", "--project", "rel-proj", "--intent", "验证相对目录持久化",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, packed = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "rel-env", "--summary", "相对目录打包",
+            "--project", "rel-proj", "--node", "step-rel",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    meta = json.loads(Path(packed["meta_json_path"]).read_text(encoding="utf-8"))
+    assert meta["local_goal_dir"] == str((dir_a / "goals").resolve())
+
+    # 切换到全新目录 dir_b（仍保留相对路径环境变量 NPC_GOAL_LOCAL_DIR=./goals），record 必须回写 dir_a/goals/rel-proj
+    monkeypatch.chdir(dir_b)
+    code, rec = _run_json(
+        [
+            "brief", "record", "--brief", packed["brief_path"],
+            "--status", "DONE", "--summary", "跨目录回写完成",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec["goal_synced"] is True and rec["node_status"] == "done"
+    assert not (dir_b / "goals").exists()
+
+    monkeypatch.chdir(dir_a)
+    code, st = _run_json(["goal", "status", "--project", "rel-proj"], capsys=capsys)
+    assert code == 0 and next(n for n in st["nodes"] if n["id"] == "step-rel")["status"] == "done"
+
+

@@ -1676,7 +1676,7 @@ def _pack(args: argparse.Namespace) -> dict:
     packed_goal_rev: int | None = None
     goal_header_md: str = ""
     goal_store: _goal.LocalStore | _goal.VikingStore | None = None
-    goal_config_raw = _arg_opt(args, "config")
+    goal_config_raw = _arg_opt(args, "config") or _env_opt("NPC_CONFIG")
     goal_config_path: str | None = None
     goal_base_url: str | None = None
     if project:
@@ -1697,7 +1697,10 @@ def _pack(args: argparse.Namespace) -> dict:
         project = proj_name
         packed_goal_rev = goal_ctx["goal"]["goal_rev"]
         goal_header_md = _render_goal_header_md(goal_ctx["goal"], goal_ctx["node"])
-        if isinstance(goal_store, _goal.VikingStore):
+        if isinstance(goal_store, _goal.LocalStore):
+            # 无论来自 --local-goal-dir 还是相对路径 NPC_GOAL_LOCAL_DIR，均保存绝对根路径
+            local_goal_dir_resolved = str(goal_store.dir.parent.resolve())
+        elif isinstance(goal_store, _goal.VikingStore):
             goal_base_url = goal_store.client.base_url
 
     # 解析可选 T3 mesh（仅当 --to 与 mesh_file 同时提供）
