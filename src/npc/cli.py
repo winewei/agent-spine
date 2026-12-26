@@ -2326,12 +2326,7 @@ exit code:
         default=None,
         help="覆盖 [brief].sync_mode",
     )
-    p_brief_pack.add_argument(
-        "--sync",
-        action="store_true",
-        default=False,
-        help="显式要求立即执行 Git rebase-push 同步",
-    )
+    p_brief_pack.add_argument("--sync", action="store_true", default=False, help="立即执行 Git rebase-push 同步")
     p_brief_pack.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_pack.add_argument("--branch", default=None, help="覆盖 [brief].branch")
     p_brief_pack.add_argument("--mesh-file", default=None, help="覆盖 [brief].mesh_file")
@@ -2386,12 +2381,7 @@ exit code:
         default=None,
         help="覆盖 [brief].sync_mode",
     )
-    p_brief_record.add_argument(
-        "--sync",
-        action="store_true",
-        default=False,
-        help="显式要求立即执行 Git rebase-push 同步",
-    )
+    p_brief_record.add_argument("--sync", action="store_true", default=False, help="立即执行 Git rebase-push 同步")
     p_brief_record.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_record.add_argument("--branch", default=None, help="覆盖 [brief].branch")
     p_brief_record.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
@@ -2423,12 +2413,7 @@ exit code:
         default=None,
         help="覆盖 [brief].sync_mode",
     )
-    p_brief_inspect.add_argument(
-        "--sync",
-        action="store_true",
-        default=False,
-        help="显式要求立即执行 Git rebase-push 同步",
-    )
+    p_brief_inspect.add_argument("--sync", action="store_true", default=False, help="立即执行 Git rebase-push 同步")
     p_brief_inspect.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_inspect.add_argument("--branch", default=None, help="覆盖 [brief].branch")
     p_brief_inspect.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
@@ -2439,30 +2424,18 @@ exit code:
 
     p_brief_sync = sub_brief.add_parser(
         "sync",
-        help="定期批量提交、变基并推送本机积压 brief 任务目录",
+        help="批量提交、变基并推送本机积压 brief 任务目录",
         formatter_class=_EPILOG_FMT,
-        epilog="""\
-扫描 repo_path 中未跟踪/修改/删除的 brief 任务目录（默认仅纳入 meta.host == 本机 host），
-批量 git commit --only 后执行 fetch + pull --rebase --autostash 并按需 push（含断网恢复补推）。
-
-exit code:
-  0  成功
-  1  Git 同步失败
-  2  配置或分支校验错误
-""",
     )
     p_brief_sync.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
     p_brief_sync.add_argument("--host", default=None, help="覆盖 [brief].host")
     p_brief_sync.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_sync.add_argument("--branch", default=None, help="覆盖 [brief].branch")
-    p_brief_sync.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
-    p_brief_sync.add_argument("--all-hosts", action="store_true", default=False, help="纳入全部主机桶的合法 brief 任务目录")
-    p_brief_sync.add_argument("--dry-run", action="store_true", default=False, help="仅预览待同步任务目录，不执行任何 Git 写操作或网络请求")
-    p_brief_sync.add_argument("--verify-timeout", type=int, default=300, help="延迟 DONE 任务复验超时秒数（默认 300）")
+    p_brief_sync.add_argument("--timezone", default=None, help="覆盖 [brief].timezone")
+    p_brief_sync.add_argument("--all-hosts", action="store_true", default=False, help="纳入全部主机的 brief 目录")
+    p_brief_sync.add_argument("--dry-run", action="store_true", default=False, help="仅预览待同步任务目录")
     p_brief_sync.add_argument("--config", default=None, help="显式 TOML 配置路径")
-    p_brief_sync.set_defaults(
-        handler=_make_handler("brief", "cli_sync"), _cmd_path="brief sync"
-    )
+    p_brief_sync.set_defaults(handler=_make_handler("brief", "cli_sync"), _cmd_path="brief sync")
 
     return parser
 
