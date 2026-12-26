@@ -196,12 +196,12 @@ def run_test_cmd(
     默认路径（POSIX）在独立进程组中运行，命令结束或超时后整组 SIGKILL，回收测试
     派生的残留子进程；输出落临时文件，残留进程持有输出句柄时也不会阻塞等待。
     注入非默认 ``runner`` 时直接委托，不做进程组回收与超时（测试用）；
-    非 POSIX 平台退回 ``subprocess.run`` 的超时语义。
+    无 ``os.killpg`` 的平台（如 Windows）退回 ``subprocess.run`` 的超时语义。
     """
     argv = shlex.split(cmd)
     if runner is not subprocess.run:
         return runner(argv, shell=False, cwd=str(repo_root), capture_output=True, text=True)
-    if not hasattr(os, "waitid") or not hasattr(os, "killpg"):
+    if not hasattr(os, "killpg"):
         try:
             return subprocess.run(argv, cwd=str(repo_root), capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
@@ -227,21 +227,29 @@ def run_in_group(argv: list[str], cwd: Path | str | None,
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, stdout=out, stderr=err,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
-        # WNOWAIT 等待不回收 leader：其 pid 在整组回收前不会被复用为他人的进程组号
         timed_out = False
+        returncode: int | None = None
         try:
-            if timeout is None:
-                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+            if hasattr(os, "waitid"):
+                # WNOWAIT 等待不回收 leader：其 pid 在整组回收前不会被复用为他人的进程组号
+                if timeout is None:
+                    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+                else:
+                    deadline = time.monotonic() + timeout
+                    while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        time.sleep(0.1)
             else:
-                deadline = time.monotonic() + timeout
-                while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
-                    if time.monotonic() >= deadline:
-                        timed_out = True
-                        break
-                    time.sleep(0.1)
+                try:
+                    returncode = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
         finally:
             _kill_group(proc.pid)
-            returncode = proc.wait()
+            if returncode is None:
+                returncode = proc.wait()
         out.seek(0)
         err.seek(0)
         stdout = out.read().decode(errors="replace")

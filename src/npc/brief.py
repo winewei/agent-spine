@@ -21,7 +21,6 @@ import re
 import secrets
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -31,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from . import _io, config as _config, paths as _paths
 
@@ -55,6 +55,7 @@ ENV_SYNC_MODE = "NPC_BRIEF_SYNC_MODE"
 ENV_REMOTE = "NPC_BRIEF_REMOTE"
 ENV_BRANCH = "NPC_BRIEF_BRANCH"
 ENV_MESH_FILE = "NPC_BRIEF_MESH_FILE"
+ENV_TIMEZONE = "NPC_BRIEF_TIMEZONE"
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HOST_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
@@ -83,6 +84,7 @@ class EffectiveBriefConfig:
     remote: str
     branch: str
     mesh_file: Path | None
+    timezone: str
     storage_root: Path
     storage_mode: str  # "repo" | "local"
     local_briefs_root: Path
@@ -240,6 +242,12 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
     mesh_raw = _pick("mesh_file", ENV_MESH_FILE, bcfg.mesh_file)
     mesh_file = Path(mesh_raw).expanduser().resolve() if mesh_raw else None
 
+    timezone_raw = _pick("timezone", ENV_TIMEZONE, bcfg.timezone) or _config.DEFAULT_BRIEF_TIMEZONE
+    try:
+        timezone = _config.validate_brief_timezone(timezone_raw, source="runtime")
+    except _config.ConfigError as e:
+        raise BriefError("invalid_config", str(e), exit_code=2) from e
+
     explicit_task_log = _arg_opt(args, "task_log_dir")
     if explicit_task_log:
         local_briefs_root = (Path(explicit_task_log).expanduser().resolve() / "briefs")
@@ -282,6 +290,7 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
         remote=remote,
         branch=branch,
         mesh_file=mesh_file,
+        timezone=timezone,
         storage_root=storage_root,
         storage_mode=storage_mode,
         local_briefs_root=local_briefs_root,
@@ -782,20 +791,38 @@ def _find_task_dir_in_root(root: Path, task_id: str, preferred_host: str | None)
     return None
 
 
-def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
-    raw = (brief_arg or "").strip()
-    if not raw:
-        raise BriefError("invalid_brief_id", "--brief 不能为空", exit_code=2)
+def _now_in_timezone(tz_name: str) -> datetime:
+    if tz_name == "local":
+        return datetime.now().astimezone()
+    return datetime.now(ZoneInfo(tz_name))
 
-    p = Path(raw).expanduser()
-    if p.is_file():
-        if p.name not in (BRIEF_FILENAME, META_FILENAME):
+
+def _strip_brief_sha_suffix(raw: str) -> tuple[str, str | None]:
+    """剥离可选的 ``@<sha>`` 后缀；若完整字面路径已存在则原样保留。"""
+    if Path(raw).expanduser().exists():
+        return raw, None
+    m = _SHA_SUFFIX_RE.match(raw)
+    if m:
+        return m.group(1), m.group(2)
+    return raw, None
+
+
+def _validate_brief_candidate(
+    candidate: Path, raw: str, *, boundary: Path | None = None
+) -> Path:
+    resolved = candidate.resolve()
+    if boundary is not None and not resolved.is_relative_to(boundary):
+        raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
+    if candidate.is_file():
+        if candidate.name not in (BRIEF_FILENAME, META_FILENAME):
             raise BriefError(
                 "invalid_brief_path",
                 f"--brief 文件路径仅允许 {BRIEF_FILENAME} 或 {META_FILENAME}：{raw}",
                 exit_code=2,
             )
-        parent = p.parent.resolve()
+        parent = resolved.parent
+        if boundary is not None and not parent.is_relative_to(boundary):
+            raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
         if not (parent / META_FILENAME).is_file():
             raise BriefError(
                 "brief_not_found",
@@ -803,26 +830,61 @@ def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
                 exit_code=3,
             )
         return parent
-    if p.is_dir():
-        if (p / META_FILENAME).is_file():
-            return p.resolve()
+    if candidate.is_dir():
+        if (resolved / META_FILENAME).is_file():
+            return resolved
         raise BriefError(
             "brief_not_found",
-            f"任务目录缺少 {META_FILENAME}：{p}",
+            f"任务目录缺少 {META_FILENAME}：{candidate}",
             exit_code=3,
         )
+    raise BriefError("brief_not_found", f"未找到任务目录或文件：{raw}", exit_code=3)
+
+
+def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
+    raw = (brief_arg or "").strip()
+    if not raw:
+        raise BriefError("invalid_brief_id", "--brief 不能为空", exit_code=2)
+
+    raw_path, _ = _strip_brief_sha_suffix(raw)
+    if ".." in raw_path.replace("\\", "/").split("/"):
+        raise BriefError(
+            "invalid_brief_id",
+            f"--brief 非法路径：{raw!r}",
+            exit_code=2,
+        )
+
+    p = Path(raw_path).expanduser()
+    if p.is_file() or p.is_dir():
+        return _validate_brief_candidate(p, raw)
+
+    # 相对路径优先按 repo_path 解析（兼容 spawn_message 直接输出的仓内相对路径与 @SHA）
+    if eff.repo_path is not None and not p.is_absolute():
+        repo_root = eff.repo_path.resolve()
+        repo_cand = repo_root / p
+        repo_resolved = repo_cand.resolve()
+        if not repo_resolved.is_relative_to(repo_root):
+            raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
+        if repo_cand.exists() or repo_cand.is_symlink():
+            return _validate_brief_candidate(repo_cand, raw, boundary=repo_root)
+
+    has_sep = os.sep in raw_path or (os.altsep is not None and os.altsep in raw_path)
+
+    # 本地模式下含路径分隔符时，允许相对 local_briefs_root 的路径
+    if eff.repo_path is None and not p.is_absolute() and has_sep:
+        local_root = eff.local_briefs_root.resolve()
+        local_cand = local_root / p
+        local_resolved = local_cand.resolve()
+        if not local_resolved.is_relative_to(local_root):
+            raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
+        if local_cand.exists() or local_cand.is_symlink():
+            return _validate_brief_candidate(local_cand, raw, boundary=local_root)
 
     # 若包含路径分隔符或看似显式路径但不存在，则直接报 not found（防误当 task_id）
-    if os.sep in raw or (os.altsep and os.altsep in raw) or raw.startswith((".", "~")):
-        if ".." in raw.replace("\\", "/").split("/"):
-            raise BriefError(
-                "invalid_brief_id",
-                f"--brief 非法路径：{raw!r}",
-                exit_code=2,
-            )
+    if has_sep or raw_path.startswith((".", "~")):
         raise BriefError("brief_not_found", f"未找到任务目录或文件：{raw}", exit_code=3)
 
-    task_id = _validate_bare_task_id(raw)
+    task_id = _validate_bare_task_id(raw_path)
 
     if eff.repo_path is not None:
         hit = _find_task_dir_in_root(eff.repo_path, task_id, eff.host)
@@ -844,8 +906,8 @@ def _find_branch_mr_meta(
     """在 ``branch-mr`` 模式下从远端/本地任务分支定位 ``meta.json``。
 
     同时支持裸 ``task_id`` 与仓内显式路径（绝对路径或相对路径，含 ``BRIEF.md`` /
-    ``meta.json`` 或任务目录）。返回 ``(task_branch, git_ref, rel_task_dir, meta_dict)``，
-    未找到返回 ``None``。
+    ``meta.json`` 或任务目录，及可选 ``@SHA`` 后缀）。返回
+    ``(task_branch, git_ref, rel_task_dir, meta_dict)``，未找到返回 ``None``。
     """
     if eff.repo_path is None or eff.sync_mode != "branch-mr":
         return None
@@ -853,22 +915,23 @@ def _find_branch_mr_meta(
     if not raw:
         return None
 
+    raw_path, _ = _strip_brief_sha_suffix(raw)
     repo = eff.repo_path
     repo_root = repo.resolve()
     is_path_form = (
-        os.sep in raw
-        or (os.altsep is not None and os.altsep in raw)
-        or raw.startswith((".", "~"))
+        os.sep in raw_path
+        or (os.altsep is not None and os.altsep in raw_path)
+        or raw_path.startswith((".", "~"))
     )
 
     if is_path_form:
-        if ".." in raw.replace("\\", "/").split("/"):
+        if ".." in raw_path.replace("\\", "/").split("/"):
             raise BriefError(
                 "invalid_brief_id",
                 f"--brief 非法路径：{raw!r}",
                 exit_code=2,
             )
-        p = Path(raw).expanduser()
+        p = Path(raw_path).expanduser()
         candidate = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
         if not candidate.is_relative_to(repo_root) or candidate == repo_root:
             return None
@@ -956,7 +1019,7 @@ def _find_branch_mr_meta(
                     return hit
         return None
 
-    task_id = _validate_bare_task_id(raw)
+    task_id = _validate_bare_task_id(raw_path)
     preferred = f"task/{eff.host}/{task_id}"
 
     candidates: list[tuple[str, str]] = []
@@ -1451,8 +1514,8 @@ def _pack(args: argparse.Namespace) -> dict:
     if eff.sync_mode == "rebase-push":
         _pre_sync_rebase_push(eff)
 
-    now = datetime.now().astimezone()
-    created_at = _io.now_iso()
+    now = _now_in_timezone(eff.timezone)
+    created_at = now.isoformat(timespec="seconds")
     from_key = _arg_opt(args, "from_key")
     to_key = _arg_opt(args, "to_key")
     reply_chain = [
@@ -1549,6 +1612,7 @@ def _pack(args: argparse.Namespace) -> dict:
             "reply_chain": reply_chain,
             "proj_key": eff.proj_key,
             "cwd": str(Path.cwd().resolve()),
+            "timezone": eff.timezone,
             "created_at": created_at,
         }
         _atomic_write_json(brief_dir / META_FILENAME, meta)
@@ -1604,6 +1668,7 @@ def _pack(args: argparse.Namespace) -> dict:
         "role": args.role,
         "summary": summary,
         "host": eff.host,
+        "timezone": eff.timezone,
         "storage_mode": eff.storage_mode,
         "repo_path": str(eff.repo_path) if eff.repo_path else None,
         "brief_dir": str(brief_dir),
@@ -1731,40 +1796,12 @@ def _run_verify_in_group(
     argv: list[str], cwd: Path, timeout: int
 ) -> tuple[int, str, str, bool]:
     """在独立进程组运行验证命令，结束或超时后整组 SIGKILL 回收子进程树。"""
-    if hasattr(os, "waitid") and hasattr(os, "killpg"):
+    if hasattr(os, "killpg"):
         from . import verify as _verify
 
         proc, timed_out = _verify.run_in_group(argv, cwd, float(timeout))
         rc = _verify.TEST_TIMEOUT_RETURNCODE if timed_out else proc.returncode
         return rc, proc.stdout, proc.stderr, timed_out
-
-    if hasattr(os, "killpg"):
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            proc = subprocess.Popen(
-                argv,
-                shell=False,
-                cwd=cwd,
-                stdout=out,
-                stderr=err,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            timed_out = False
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            finally:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                rc = proc.wait()
-            out.seek(0)
-            err.seek(0)
-            stdout = out.read().decode("utf-8", "replace")
-            stderr = err.read().decode("utf-8", "replace")
-        return (124 if timed_out else rc), stdout, stderr, timed_out
 
     try:
         proc = subprocess.run(
@@ -1960,7 +1997,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     )
     log_file = brief_dir / VERIFY_LOG_FILENAME
 
-    now_iso = _io.now_iso()
+    now_iso = _now_in_timezone(eff.timezone).isoformat(timespec="seconds")
     result_json_path = brief_dir / RESULT_JSON_FILENAME
     done_marker_path = brief_dir / DONE_FILENAME
 

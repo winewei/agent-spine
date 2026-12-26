@@ -494,6 +494,7 @@ def test_brief_defaults_are_local_none(tmp_path: Path):
     assert cfg.brief.remote == "origin"
     assert cfg.brief.branch == "main"
     assert cfg.brief.mesh_file is None
+    assert cfg.brief.timezone == "local"
 
 
 def test_brief_custom_table_parsed(tmp_path: Path):
@@ -512,6 +513,7 @@ sync_mode = "branch-mr"
 remote = "upstream"
 branch = "develop"
 mesh_file = "/srv/mesh.json"
+timezone = "Asia/Shanghai"
 """,
     )
     cfg = _config.load_config(repo, home=home)
@@ -523,6 +525,7 @@ mesh_file = "/srv/mesh.json"
         remote="upstream",
         branch="develop",
         mesh_file="/srv/mesh.json",
+        timezone="Asia/Shanghai",
     )
 
 
@@ -541,6 +544,12 @@ mesh_file = "/srv/mesh.json"
         ('[brief]\nlayout = "{host}/{unknown}/{task_id}"\n', "不支持的占位符"),
         ('[brief]\nlayout = "{host}/{yyyy_mm}"\n', "task_id"),
         ('[brief]\nlayout = "{task_id"\n', "模板语法错误"),
+        ('[brief]\ntimezone = "Mars/Olympus"\n', "timezone"),
+        ('[brief]\ntimezone = "../UTC"\n', "timezone"),
+        ('[brief]\ntimezone = "/etc/localtime"\n', "timezone"),
+        ('[brief]\ntimezone = ""\n', "不能为空"),
+        ('[brief]\ntimezone = "   "\n', "不能为空"),
+        ('[brief]\ntimezone = 123\n', "必须是字符串"),
     ],
 )
 def test_brief_config_rejects_invalid(tmp_path: Path, body: str, match: str):
@@ -551,3 +560,23 @@ def test_brief_config_rejects_invalid(tmp_path: Path, body: str, match: str):
     _write(repo / ".npc" / "config.toml", body)
     with pytest.raises(_config.ConfigError, match=match):
         _config.load_config(repo, home=home)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("local", "local"),
+        ("LOCAL", "local"),
+        ("UTC", "UTC"),
+        ("Asia/Shanghai", "Asia/Shanghai"),
+    ],
+)
+def test_brief_timezone_valid_values(raw: str, expected: str):
+    assert _config.validate_brief_timezone(raw) == expected
+    assert _config.BriefConfig(timezone=raw).timezone == expected
+
+
+@pytest.mark.parametrize("raw", ["Mars/Olympus", "../UTC", "/UTC", "UTC\\foo", "  "])
+def test_brief_timezone_invalid_values(raw: str):
+    with pytest.raises(_config.ConfigError, match="timezone"):
+        _config.BriefConfig(timezone=raw)

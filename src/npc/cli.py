@@ -2277,7 +2277,7 @@ exit code:
 未配置 [brief] 时默认为本地模式（sync_mode=none），落 <task_log_dir>/briefs/<task_id>/，零 git 调用。
 
 stdout:
-  {"ok": true, "brief_id", "slug", "trace", "role", "summary", "host",
+  {"ok": true, "brief_id", "slug", "trace", "role", "summary", "host", "timezone",
    "storage_mode", "repo_path", "brief_dir", "meta_json_path", "brief_path",
    "brief_sha256", "paths", "cross_host", "hop", "reply_chain",
    "experience_injected", "spawn_message", "spawn_bytes",
@@ -2329,6 +2329,7 @@ exit code:
     p_brief_pack.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_pack.add_argument("--branch", default=None, help="覆盖 [brief].branch")
     p_brief_pack.add_argument("--mesh-file", default=None, help="覆盖 [brief].mesh_file")
+    p_brief_pack.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
     p_brief_pack.add_argument("--config", default=None, help="显式 TOML 配置路径")
     p_brief_pack.set_defaults(
         handler=_make_handler("brief", "cli_pack"), _cmd_path="brief pack"
@@ -2349,7 +2350,7 @@ exit code:
   3  未找到对应 brief / meta.json
 """,
     )
-    p_brief_record.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径")
+    p_brief_record.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径（支持 @SHA 后缀）")
     p_brief_record.add_argument(
         "--status",
         required=True,
@@ -2381,6 +2382,7 @@ exit code:
     )
     p_brief_record.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_record.add_argument("--branch", default=None, help="覆盖 [brief].branch")
+    p_brief_record.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
     p_brief_record.add_argument("--config", default=None, help="显式 TOML 配置路径")
     p_brief_record.set_defaults(
         handler=_make_handler("brief", "cli_record"), _cmd_path="brief record"
@@ -2400,7 +2402,7 @@ exit code:
   3  未找到对应 brief 或 --full 时缺 RESULT.md
 """,
     )
-    p_brief_inspect.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径")
+    p_brief_inspect.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径（支持 @SHA 后缀）")
     p_brief_inspect.add_argument("--full", action="store_true", help="输出 RESULT.md 原文")
     p_brief_inspect.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
     p_brief_inspect.add_argument(
@@ -2411,6 +2413,7 @@ exit code:
     )
     p_brief_inspect.add_argument("--remote", default=None, help="覆盖 [brief].remote")
     p_brief_inspect.add_argument("--branch", default=None, help="覆盖 [brief].branch")
+    p_brief_inspect.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
     p_brief_inspect.add_argument("--config", default=None, help="显式 TOML 配置路径")
     p_brief_inspect.set_defaults(
         handler=_make_handler("brief", "cli_inspect"), _cmd_path="brief inspect"

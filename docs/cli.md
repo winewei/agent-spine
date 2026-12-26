@@ -2419,11 +2419,12 @@ sync_mode = "none"                                    # none（默认）| rebase
 remote = "origin"
 branch = "main"
 mesh_file = "/path/to/mesh.json"                      # 可选；仅当同时传 --to 时启用跨主机判定
+timezone = "local"                                    # 可选；local（默认）| UTC | IANA 时区（如 Asia/Shanghai）
 ```
 
 运行时覆盖优先级：`CLI 参数 > NPC_BRIEF_* 环境变量 > config.toml > 开源默认`。
 
-环境变量：`NPC_BRIEF_REPO`、`NPC_BRIEF_HOST`、`NPC_BRIEF_LAYOUT`、`NPC_BRIEF_SYNC_MODE`、`NPC_BRIEF_REMOTE`、`NPC_BRIEF_BRANCH`、`NPC_BRIEF_MESH_FILE`。
+环境变量：`NPC_BRIEF_REPO`、`NPC_BRIEF_HOST`、`NPC_BRIEF_LAYOUT`、`NPC_BRIEF_SYNC_MODE`、`NPC_BRIEF_REMOTE`、`NPC_BRIEF_BRANCH`、`NPC_BRIEF_MESH_FILE`、`NPC_BRIEF_TIMEZONE`。
 
 ### 同步策略（`sync_mode`）
 
@@ -2440,7 +2441,7 @@ npc brief pack \
   [--body-file <path> | --stdin | --body "<text>"] \
   [--verify "<cmd>"] [--role implement|review|triage] \
   [--from <k>] [--to <k>] [--hop 1..3] [--reply-chain "k1,k2"] [--trace <id>] \
-  [--repo-path P] [--host H] [--layout L] [--sync-mode M] [--remote R] [--branch B] [--mesh-file F] [--config C]
+  [--repo-path P] [--host H] [--layout L] [--sync-mode M] [--remote R] [--branch B] [--mesh-file F] [--timezone TZ] [--config C]
 ```
 
 - 已有文件通过 `--path`（别名 `--ref` / `--shared-ref`）免拷贝直传；仅在传 `--body*` 或配置 `repo_path` 时写出 `BRIEF.md`。
@@ -2451,12 +2452,12 @@ npc brief pack \
 
 ```bash
 npc brief record \
-  --brief <task_id|BRIEF.md|meta.json|dir> \
+  --brief <task_id|BRIEF.md|meta.json|dir|path@SHA> \
   --status DONE|NEED_HUMAN|BLOCKED|FAILED \
   --summary "<约100字结论>" \
   [--path <file> ...] [--result-md <file>] [--files <csv>] [--commit <sha>] [--mr <url>] \
   [--run-verify | --skip-verify-reason "<reason>"] [--verify-timeout 300] \
-  [--repo-path P] [--host H] [--sync-mode M] [--remote R] [--branch B] [--config C]
+  [--repo-path P] [--host H] [--sync-mode M] [--remote R] [--branch B] [--timezone TZ] [--config C]
 ```
 
 - `rebase-push` 模式下先 `fetch + pull --rebase --autostash` 再读 `meta.json`。
@@ -2466,7 +2467,7 @@ npc brief record \
 ### `npc brief inspect`
 
 ```bash
-npc brief inspect --brief <task_id|path> [--full] [--repo-path P] [--sync-mode M] [--remote R] [--branch B] [--config C]
+npc brief inspect --brief <task_id|path|path@SHA> [--full] [--repo-path P] [--sync-mode M] [--remote R] [--branch B] [--timezone TZ] [--config C]
 ```
 
 - 默认输出单行 JSON 摘要（未结单时 `status="PENDING"`），跨主机按本机桶优先再扫描全部其他主机桶解析裸 `task_id`。

@@ -68,6 +68,7 @@ from __future__ import annotations
 import os
 import string
 import tomllib
+import zoneinfo
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -226,13 +227,38 @@ DEFAULT_EXPERIENCE_ROOT_ENV_FILE = "~/.openviking/root.env"
 
 DEFAULT_BRIEF_LOCAL_LAYOUT = "{task_id}"
 DEFAULT_BRIEF_REPO_LAYOUT = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"
+DEFAULT_BRIEF_TIMEZONE = "local"
 SUPPORTED_BRIEF_SYNC_MODES: tuple[str, ...] = ("none", "rebase-push", "branch-mr")
 SUPPORTED_BRIEF_LAYOUT_PLACEHOLDERS: frozenset[str] = frozenset(
     {"host", "yyyy", "mm", "yyyy_mm", "yyyy_mm_dd", "proj_key", "task_id"}
 )
 _BRIEF_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"repo_path", "host", "layout", "sync_mode", "remote", "branch", "mesh_file"}
+    {"repo_path", "host", "layout", "sync_mode", "remote", "branch", "mesh_file", "timezone"}
 )
+
+
+def validate_brief_timezone(tz: str, *, source: str = "BriefConfig") -> str:
+    """校验 ``[brief].timezone``：允许 ``"local"`` 或合法 IANA 时区名（如 ``"UTC"``、``"Asia/Shanghai"``）。"""
+    if not isinstance(tz, str):
+        raise ConfigError(f"brief.timezone 必须是字符串（{source}）")
+    cleaned = tz.strip()
+    if not cleaned:
+        raise ConfigError(f"brief.timezone 不能为空字符串（{source}）")
+    if cleaned.lower() == "local":
+        return "local"
+    if (
+        ".." in cleaned.replace("\\", "/").split("/")
+        or ".." in cleaned
+        or cleaned.startswith(("/", "\\"))
+        or "\\" in cleaned
+        or "\x00" in cleaned
+    ):
+        raise ConfigError(f"brief.timezone 非法：{tz!r}（{source}）")
+    try:
+        zoneinfo.ZoneInfo(cleaned)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, KeyError) as e:
+        raise ConfigError(f"brief.timezone 未知或非法：{tz!r}（{source}）") from e
+    return cleaned
 
 
 def validate_brief_layout(layout: str, source: str = "brief.layout") -> str:
@@ -281,6 +307,7 @@ class BriefConfig:
     remote: str = "origin"
     branch: str = "main"
     mesh_file: str | None = None
+    timezone: str = DEFAULT_BRIEF_TIMEZONE
 
     def __post_init__(self) -> None:
         if self.sync_mode not in SUPPORTED_BRIEF_SYNC_MODES:
@@ -294,6 +321,9 @@ class BriefConfig:
             raise ConfigError(f"brief.branch 非法：{self.branch!r}")
         if self.layout is not None:
             validate_brief_layout(self.layout, source="BriefConfig")
+        normalized_tz = validate_brief_timezone(self.timezone, source="BriefConfig")
+        if normalized_tz != self.timezone:
+            object.__setattr__(self, "timezone", normalized_tz)
 
 
 @dataclass(frozen=True)
@@ -591,6 +621,10 @@ def _build_brief(raw: object, source: str) -> BriefConfig:
     if layout is not None:
         validate_brief_layout(layout, source=source)
 
+    timezone = validate_brief_timezone(
+        _req_nonempty_str("timezone", defaults.timezone), source=source
+    )
+
     return BriefConfig(
         repo_path=_opt_str(raw.get("repo_path"), "brief.repo_path", source),
         host=_opt_str(raw.get("host"), "brief.host", source),
@@ -599,6 +633,7 @@ def _build_brief(raw: object, source: str) -> BriefConfig:
         remote=_req_nonempty_str("remote", defaults.remote),
         branch=_req_nonempty_str("branch", defaults.branch),
         mesh_file=_opt_str(raw.get("mesh_file"), "brief.mesh_file", source),
+        timezone=timezone,
     )
 
 
