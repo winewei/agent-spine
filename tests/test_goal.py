@@ -24,7 +24,11 @@ def _run_cli(argv: list[str], capsys) -> tuple[int, dict]:
     return code, json.loads(out)
 
 
-def _start_mock_viking(api_key: str) -> tuple[ThreadingHTTPServer, dict[str, str], threading.Lock, threading.Thread]:
+def _start_mock_viking(
+    api_key: str,
+    *,
+    delete_delay: float = 0.0,
+) -> tuple[ThreadingHTTPServer, dict[str, str], threading.Lock, threading.Thread]:
     store: dict[str, str] = {}
     mu = threading.Lock()
 
@@ -81,6 +85,8 @@ def _start_mock_viking(api_key: str) -> tuple[ThreadingHTTPServer, dict[str, str
                 self._send(404, {"status": "error"})
                 return
             uri = urllib.parse.parse_qs(parsed.query).get("uri", [""])[0]
+            if delete_delay:
+                time.sleep(delete_delay)
             with mu:
                 if uri not in store:
                     self._send(404, {"status": "error"})
@@ -336,7 +342,7 @@ def test_viking_http_mode_concurrency_and_non_git_cwd(tmp_path: Path, monkeypatc
         # 模拟过期锁，验证会自动清理并继续成功写入
         with mu:
             store["viking://resources/projects/http-proj/_goal_lock.json"] = json.dumps(
-                {"token": "stale", "owner": "dead", "expires_at": time.time() - 10}
+                {"token": "deadbeef00000001", "owner": "dead", "expires_at": time.time() - 10}
             )
         update_cmds = [
             ["goal", "update", *base, "--expect-rev", "1", "--stage", "executing"],
@@ -358,9 +364,54 @@ def test_viking_http_mode_concurrency_and_non_git_cwd(tmp_path: Path, monkeypatc
         assert sum(1 for _, d in s_results if d["deduped"] is True) == 5
         assert len({d["signal_id"] for _, d in s_results}) == 1
         with mu:
-            assert "viking://resources/projects/http-proj/_goal_lock.json" not in store
+            assert not any(
+                k.endswith("/_goal_lock.json") or "/_goal_evict_" in k
+                for k in store
+            )
             sig_lines = store["viking://resources/projects/http-proj/steering.jsonl"].splitlines()
         assert len(sig_lines) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_viking_stale_lock_eviction_race(tmp_path: Path, monkeypatch, capsys) -> None:
+    api_key = "test-key-evict"
+    server, store, mu, thread = _start_mock_viking(api_key, delete_delay=0.02)
+    port = server.server_address[1]
+    try:
+        non_git = tmp_path / "plain-evict"
+        non_git.mkdir()
+        monkeypatch.chdir(non_git)
+        monkeypatch.delenv("NPC_GOAL_LOCAL_DIR", raising=False)
+        monkeypatch.setenv("OPENVIKING_BASE_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("OPENVIKING_API_KEY", api_key)
+
+        base = ["--project", "evict-proj"]
+        code, res = _run_cli(["goal", "init", *base, "--intent", "过期锁竞态"], capsys)
+        assert code == 0 and res["goal_rev"] == 1
+
+        with mu:
+            store["viking://resources/projects/evict-proj/_goal_lock.json"] = json.dumps(
+                {"token": "deadbeef00000002", "owner": "dead", "expires_at": time.time() - 10}
+            )
+        update_cmds = [
+            ["goal", "update", *base, "--expect-rev", "1", "--stage", "executing"],
+            *[["goal", "update", *base, "--expect-rev", "1", "--assumption", f"A{i}:假设{i}"] for i in range(5)],
+        ]
+        results = _call_concurrent(update_cmds, monkeypatch)
+        ok = [r for r in results if r[0] == 0]
+        conflicts = [r for r in results if r[0] == 1 and r[1].get("error") == "rev_conflict"]
+        assert len(ok) == 1 and ok[0][1]["goal_rev"] == 2
+        assert len(conflicts) == 5
+        with mu:
+            assert not any(
+                k.endswith("/_goal_lock.json") or "/_goal_evict_" in k
+                for k in store
+            )
+            final_goal = json.loads(store["viking://resources/projects/evict-proj/goal.json"])
+        assert final_goal["goal_rev"] == 2
     finally:
         server.shutdown()
         server.server_close()

@@ -19,6 +19,7 @@ from . import _io, config as _config, experience, locks as _locks, paths as _pat
 from .state import _atomic_write_text
 
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+LOCK_TOKEN_RE = re.compile(r"^[0-9a-fA-F_-]{1,64}$")
 GOAL_FILE, GOAL_MD_FILE, DAG_FILE = "goal.json", "goal.md", "dag.json"
 STEERING_FILE, MEMORY_FILE, LOCK_FILE = "steering.jsonl", "live-memory.md", "_goal_lock.json"
 NODE_KINDS = ("explore", "execute", "verify")
@@ -115,40 +116,61 @@ class VikingStore:
             if e.code != "http_404":
                 raise GoalError(e.code, e.message) from e
 
+    def _try_create(self, filename: str, payload: dict) -> bool:
+        body = {"uri": f"{self.prefix}/{filename}", "content": json.dumps(payload) + "\n", "mode": "create", "wait": False}
+        try:
+            self.client.post("/api/v1/content/write", body)
+            return True
+        except experience.ExperienceError as e:
+            if e.code == "http_409":
+                return False
+            raise GoalError(e.code, e.message) from e
+
     @contextlib.contextmanager
     def lock(self, owner: str, wait_sec: float = 10.0, ttl_sec: float = 30.0) -> Iterator[None]:
         token = secrets.token_hex(8)
         deadline = time.monotonic() + max(0.0, wait_sec)
-        while True:
-            body = {
-                "uri": f"{self.prefix}/{LOCK_FILE}",
-                "content": json.dumps({"token": token, "owner": owner, "expires_at": time.time() + ttl_sec}) + "\n",
-                "mode": "create",
-                "wait": False,
-            }
-            try:
-                self.client.post("/api/v1/content/write", body)
-                break
-            except experience.ExperienceError as e:
-                if e.code != "http_409":
-                    raise GoalError(e.code, e.message) from e
-            cur = None
-            with contextlib.suppress(GoalError):
-                cur = _load_json(self, LOCK_FILE)
-            exp = cur.get("expires_at") if cur else None
-            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and time.time() > exp:
-                self.delete_file(LOCK_FILE)
-                continue
-            if time.monotonic() >= deadline:
-                raise GoalError("lock_busy", "项目远程锁繁忙，请稍后重试", 1)
-            time.sleep(0.05)
+        acquired = False
+        evict_files: list[str] = []
         try:
+            while True:
+                if self._try_create(LOCK_FILE, {"token": token, "owner": owner, "expires_at": time.time() + ttl_sec}):
+                    acquired = True
+                    break
+                cur = None
+                with contextlib.suppress(GoalError):
+                    cur = _load_json(self, LOCK_FILE)
+                exp = cur.get("expires_at") if cur else None
+                stale_tok = cur.get("token") if cur else None
+                if (
+                    isinstance(exp, (int, float))
+                    and not isinstance(exp, bool)
+                    and time.time() > exp
+                    and isinstance(stale_tok, str)
+                    and LOCK_TOKEN_RE.fullmatch(stale_tok)
+                ):
+                    evict_name = f"_goal_evict_{stale_tok}.json"
+                    if self._try_create(evict_name, {"by": token}):
+                        evict_files.append(evict_name)
+                        recheck = None
+                        with contextlib.suppress(GoalError):
+                            recheck = _load_json(self, LOCK_FILE)
+                        if recheck and recheck.get("token") == stale_tok:
+                            self.delete_file(LOCK_FILE)
+                        continue
+                if time.monotonic() >= deadline:
+                    raise GoalError("lock_busy", "项目远程锁繁忙，请稍后重试", 1)
+                time.sleep(0.05)
             yield
         finally:
-            with contextlib.suppress(GoalError):
-                cur = _load_json(self, LOCK_FILE)
-                if cur and cur.get("token") == token:
-                    self.delete_file(LOCK_FILE)
+            if acquired:
+                with contextlib.suppress(GoalError):
+                    cur = _load_json(self, LOCK_FILE)
+                    if cur and cur.get("token") == token:
+                        self.delete_file(LOCK_FILE)
+            for ef in evict_files:
+                with contextlib.suppress(GoalError):
+                    self.delete_file(ef)
 
 
 def _open_store(args: argparse.Namespace) -> tuple[str, LocalStore | VikingStore]:
