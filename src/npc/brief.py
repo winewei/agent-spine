@@ -1457,6 +1457,11 @@ def _build_spawn_message(
                 if item_path.is_absolute() and item_path.is_relative_to(repo_path):
                     display_paths.append(f"{item_path.relative_to(repo_path).as_posix()}@{sync_commit}")
                     continue
+                if not item_path.is_absolute():
+                    rel_disp = _normalize_rel_posix(item)
+                    if rel_disp:
+                        display_paths.append(f"{rel_disp}@{sync_commit}")
+                        continue
             display_paths.append(item)
         lines.append(f"paths: {', '.join(display_paths)}")
     if mr_url:
@@ -1671,47 +1676,14 @@ def _pack(args: argparse.Namespace) -> dict:
     mesh_info = _resolve_mesh_target(eff.mesh_file, _arg_opt(args, "to_key"))
     cross_host = bool(mesh_info["cross_host"])
 
-    repo_root_for_pack = eff.repo_path.resolve() if eff.repo_path is not None else None
-    wt_root_for_pack = (
-        _detect_proj_root_no_git(repo_root_for_pack)[0].resolve()
-        if repo_root_for_pack is not None
-        else None
-    )
+    orig_path_pairs: list[tuple[str, str | None]] = []
     orig_raw_paths: list[str] = []
-    raw_paths: list[str] = []
     for item in (getattr(args, "paths", None) or []):
         if not item:
             continue
         p_str, sha = _split_path_sha(item)
+        orig_path_pairs.append((p_str, sha))
         orig_raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
-        norm_p_str = p_str
-        if repo_root_for_pack is not None:
-            p = Path(p_str).expanduser()
-            if not p.is_absolute():
-                p_res = (Path.cwd() / p).resolve()
-                if p_res.is_relative_to(repo_root_for_pack) and p_res != repo_root_for_pack:
-                    norm_p_str = p_res.relative_to(repo_root_for_pack).as_posix()
-                elif (
-                    wt_root_for_pack is not None
-                    and p_res.is_relative_to(wt_root_for_pack)
-                    and p_res != wt_root_for_pack
-                ):
-                    norm_p_str = str(p_res)
-                else:
-                    matched_rel = (
-                        _match_repo_relative_sha(repo_root_for_pack, p_str, sha, p_res)
-                        if sha is not None
-                        else None
-                    )
-                    if matched_rel is not None:
-                        norm_p_str = matched_rel
-                    elif p_res.exists() or p_res.parent.is_dir():
-                        norm_p_str = str(p_res)
-        raw_paths.append(f"{norm_p_str}@{sha}" if sha else norm_p_str)
-
-    sync_hint = ""
-    if cross_host and (eff.sync_mode == "none" or (eff.sync_mode == "auto" and eff.repo_path is None)):
-        raw_paths, sync_hint = _validate_cross_host_shared_paths(raw_paths)
 
     will_sync_now = (eff.sync_mode == "rebase-push") or (
         eff.sync_mode == "auto"
@@ -1719,6 +1691,18 @@ def _pack(args: argparse.Namespace) -> dict:
         and (cross_host or bool(getattr(args, "sync", False)))
     )
     validate_synced_paths = will_sync_now or eff.sync_mode == "branch-mr"
+
+    raw_paths, meta_path_entries = _normalize_synced_repo_path_entries(
+        eff, orig_path_pairs, sync_active=validate_synced_paths
+    )
+
+    sync_hint = ""
+    if cross_host and (eff.sync_mode == "none" or (eff.sync_mode == "auto" and eff.repo_path is None)):
+        raw_paths, sync_hint = _validate_cross_host_shared_paths(raw_paths)
+        meta_path_entries = [
+            {"path": p, "sha": sha}
+            for p, sha in (_split_path_sha(item) for item in raw_paths)
+        ]
 
     if will_sync_now:
         _pre_sync_rebase_push(eff, force=True)
@@ -1755,6 +1739,7 @@ def _pack(args: argparse.Namespace) -> dict:
         )
         brief_dir.mkdir(parents=True, exist_ok=True)
         final_paths = list(raw_paths)
+        final_path_entries = list(meta_path_entries)
 
         brief_md_file = brief_dir / BRIEF_FILENAME
         if body_text is not None:
@@ -1763,6 +1748,7 @@ def _pack(args: argparse.Namespace) -> dict:
             brief_sha256 = _sha256_file(brief_md_file)
             if brief_path not in final_paths:
                 final_paths.append(brief_path)
+                final_path_entries.append({"path": brief_path, "sha": None})
         elif eff.repo_path is not None:
             thin_md = _render_pointer_brief_md(
                 brief_id=task_id,
@@ -1784,6 +1770,7 @@ def _pack(args: argparse.Namespace) -> dict:
             brief_sha256 = _sha256_file(brief_md_file)
             if brief_path not in final_paths:
                 final_paths.append(brief_path)
+                final_path_entries.append({"path": brief_path, "sha": None})
 
         exp_injected, exp_skipped, exp_path = _maybe_recall_experience(
             role=args.role,
@@ -1794,6 +1781,7 @@ def _pack(args: argparse.Namespace) -> dict:
         )
         if exp_path and exp_path not in final_paths:
             final_paths.append(exp_path)
+            final_path_entries.append({"path": exp_path, "sha": None})
 
         meta = {
             "schema_version": SCHEMA_VERSION,
@@ -1809,6 +1797,7 @@ def _pack(args: argparse.Namespace) -> dict:
             "sync_branch": planned_sync_branch,
             "rel_task_dir": rel_task_dir,
             "paths": final_paths,
+            "path_entries": final_path_entries,
             "brief_path": brief_path,
             "brief_sha256": brief_sha256,
             "result_json_path": str(brief_dir / RESULT_JSON_FILENAME),
@@ -1952,8 +1941,12 @@ def _normalize_synced_repo_path_entries(
         if sync_active is None
         else sync_active
     )
-    normalize_repo_rel = eff.sync_mode != "none" or is_active
-    repo_root = eff.repo_path.resolve() if eff.repo_path is not None else None
+    sync_enabled = eff.sync_mode != "none"
+    repo_root = (
+        eff.repo_path.resolve()
+        if sync_enabled and eff.repo_path is not None
+        else None
+    )
     wt_root = (
         _detect_proj_root_no_git(repo_root)[0].resolve()
         if repo_root is not None
@@ -1966,8 +1959,12 @@ def _normalize_synced_repo_path_entries(
         norm_p = p_str
         p = Path(p_str).expanduser()
         p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
-        if repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
-            if normalize_repo_rel:
+        if not sync_enabled:
+            if explicit_sha is not None and not p.is_absolute():
+                if p_res.exists() or p_res.parent.is_dir():
+                    norm_p = str(p_res)
+        elif repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
+            if sync_enabled or is_active:
                 norm_p = p_res.relative_to(repo_root).as_posix()
         elif not p.is_absolute() and (repo_root is not None or explicit_sha is not None):
             matched_rel = (
@@ -2927,31 +2924,47 @@ def _collect_pending_brief_dirs(
     )
 
 
-def _extract_entries_for_sync_validation(
-    meta: dict | None, result_data: dict | None
+def _extract_obj_path_entries(
+    obj: dict | None, *, repo: Path | None = None
 ) -> list[tuple[str, str | None]]:
-    entries: list[tuple[str, str | None]] = []
-    if isinstance(meta, dict):
-        for item in meta.get("paths") or []:
-            if isinstance(item, str) and item:
-                entries.append(_split_stored_path_sha(item))
-    if isinstance(result_data, dict):
-        raw_entries = result_data.get("path_entries")
-        if isinstance(raw_entries, list) and raw_entries:
-            for entry in raw_entries:
-                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                    sha_val = entry.get("sha")
-                    entries.append(
-                        (
-                            entry["path"],
-                            sha_val if isinstance(sha_val, str) and sha_val else None,
-                        )
+    if not isinstance(obj, dict):
+        return []
+    raw_entries = obj.get("path_entries")
+    if isinstance(raw_entries, list) and raw_entries:
+        out: list[tuple[str, str | None]] = []
+        for entry in raw_entries:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                sha_val = entry.get("sha")
+                out.append(
+                    (
+                        entry["path"],
+                        sha_val if isinstance(sha_val, str) and sha_val else None,
                     )
-        else:
-            for item in result_data.get("paths") or []:
-                if isinstance(item, str) and item:
-                    entries.append(_split_stored_path_sha(item))
-    return entries
+                )
+        return out
+    out = []
+    for item in obj.get("paths") or []:
+        if not isinstance(item, str) or not item:
+            continue
+        p = Path(item).expanduser()
+        if p.is_absolute():
+            if p.exists():
+                out.append((item, None))
+                continue
+        elif repo is not None and (repo / item).exists():
+            out.append((item, None))
+            continue
+        out.append(_split_stored_path_sha(item))
+    return out
+
+
+def _extract_entries_for_sync_validation(
+    meta: dict | None, result_data: dict | None, *, repo: Path | None = None
+) -> list[tuple[str, str | None]]:
+    return [
+        *_extract_obj_path_entries(meta, repo=repo),
+        *_extract_obj_path_entries(result_data, repo=repo),
+    ]
 
 
 def _read_optional_json_dict(path: Path, error_code: str) -> dict | None:
@@ -3155,7 +3168,7 @@ def _sync(args: argparse.Namespace) -> tuple[dict, int]:
         result_data = _read_optional_json_dict(
             brief_dir / RESULT_JSON_FILENAME, "invalid_result"
         )
-        ref_entries = _extract_entries_for_sync_validation(meta, result_data)
+        ref_entries = _extract_entries_for_sync_validation(meta, result_data, repo=repo)
         _validate_git_path_entries(
             wt_root,
             repo,

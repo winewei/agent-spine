@@ -5425,3 +5425,117 @@ def test_pack_parent_dir_missing_repo_path_rejected_when_syncing(
         )
         assert code == 2
         assert err["error"] == "unsynced_repo_path"
+
+
+def test_sync_mode_none_with_non_git_repo_path_zero_git_calls(
+    tmp_path: Path, monkeypatch, capsys
+):
+    # cwd is a source git repo; --repo-path is a plain NON-git directory
+    src_repo = tmp_path / "src-repo"
+    src_repo.mkdir()
+    _git(src_repo, "init", "-b", "main")
+    _git(src_repo, "config", "user.email", "src@test.local")
+    _git(src_repo, "config", "user.name", "Src")
+    (src_repo / "report.md").write_text("# Source Report\n", encoding="utf-8")
+    _git(src_repo, "add", "report.md")
+    _git(src_repo, "commit", "-m", "add report")
+    commit_sha = _git(src_repo, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    plain_dir = tmp_path / "plain-non-git-dir"
+    plain_dir.mkdir()
+    monkeypatch.chdir(src_repo)
+
+    real_run = subprocess.run
+
+    def _no_git(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            raise AssertionError(f"sync_mode=none 不应调用 git: {cmd}")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _no_git)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "none-plain-repo",
+            "--summary",
+            "none 模式非 git repo_path 零 git 调用",
+            "--path",
+            f"report.md@{commit_sha}",
+            "--repo-path",
+            str(plain_dir),
+            "--sync-mode",
+            "none",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert pack_out["ok"] is True
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "record 同样零 git 调用",
+            "--result-md",
+            f"report.md@{commit_sha}",
+            "--repo-path",
+            str(plain_dir),
+            "--sync-mode",
+            "none",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["ok"] is True
+
+
+def test_pack_meta_path_entries_preserves_literal_at_hex_in_sync(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo_a = clones["host-a"]
+    literal_file = repo_a / "input@deadbeef"
+    literal_file.write_text("literal filename content\n", encoding="utf-8")
+    _git(repo_a, "add", "input@deadbeef")
+    _git(repo_a, "commit", "-m", "add literal input@deadbeef")
+    _git(repo_a, "push", "origin", "main")
+    monkeypatch.chdir(repo_a)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "literal-hex-meta",
+            "--summary",
+            "meta.json path_entries 保留字面 input@deadbeef",
+            "--path",
+            "input@deadbeef",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    meta = json.loads((Path(pack_out["brief_dir"]) / "meta.json").read_text(encoding="utf-8"))
+    assert {"path": "input@deadbeef", "sha": None} in meta["path_entries"]
+
+    code, synced = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert synced["synced"] is True
