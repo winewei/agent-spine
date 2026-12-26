@@ -1671,11 +1671,40 @@ def _pack(args: argparse.Namespace) -> dict:
     mesh_info = _resolve_mesh_target(eff.mesh_file, _arg_opt(args, "to_key"))
     cross_host = bool(mesh_info["cross_host"])
 
+    repo_root_for_pack = eff.repo_path.resolve() if eff.repo_path is not None else None
+    wt_root_for_pack = (
+        _detect_proj_root_no_git(repo_root_for_pack)[0].resolve()
+        if repo_root_for_pack is not None
+        else None
+    )
     raw_paths: list[str] = []
     for item in (getattr(args, "paths", None) or []):
-        if item:
-            p_str, sha = _split_path_sha(item)
-            raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
+        if not item:
+            continue
+        p_str, sha = _split_path_sha(item)
+        if repo_root_for_pack is not None:
+            p = Path(p_str).expanduser()
+            if not p.is_absolute():
+                p_res = (Path.cwd() / p).resolve()
+                if p_res.is_relative_to(repo_root_for_pack) and p_res != repo_root_for_pack:
+                    p_str = p_res.relative_to(repo_root_for_pack).as_posix()
+                elif (
+                    wt_root_for_pack is not None
+                    and p_res.is_relative_to(wt_root_for_pack)
+                    and p_res != wt_root_for_pack
+                ):
+                    p_str = str(p_res)
+                else:
+                    matched_rel = (
+                        _match_repo_relative_sha(repo_root_for_pack, p_str, sha, p_res)
+                        if sha is not None
+                        else None
+                    )
+                    if matched_rel is not None:
+                        p_str = matched_rel
+                    elif p_res.exists() or p_res.parent.is_dir():
+                        p_str = str(p_res)
+        raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
 
     sync_hint = ""
     if cross_host and (eff.sync_mode == "none" or (eff.sync_mode == "auto" and eff.repo_path is None)):
@@ -1922,6 +1951,11 @@ def _normalize_synced_repo_path_entries(
     )
     normalize_repo_rel = eff.sync_mode != "none" or is_active
     repo_root = eff.repo_path.resolve() if eff.repo_path is not None else None
+    wt_root = (
+        _detect_proj_root_no_git(repo_root)[0].resolve()
+        if repo_root is not None
+        else None
+    )
     flat_out: list[str] = []
     entries_out: list[dict[str, str | None]] = []
     seen_keys: set[tuple[str, str | None]] = set()
@@ -1932,14 +1966,21 @@ def _normalize_synced_repo_path_entries(
         if repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
             if normalize_repo_rel:
                 norm_p = p_res.relative_to(repo_root).as_posix()
-        elif explicit_sha is not None and not p.is_absolute():
+        elif not p.is_absolute() and (repo_root is not None or explicit_sha is not None):
             matched_rel = (
                 _match_repo_relative_sha(repo_root, p_str, explicit_sha, p_res)
-                if repo_root is not None
+                if explicit_sha is not None and repo_root is not None
                 else None
             )
             if matched_rel is not None:
                 norm_p = matched_rel
+            elif (
+                wt_root is not None
+                and p_res.is_relative_to(wt_root)
+                and p_res != wt_root
+            ):
+                if p_res.exists() or p_res.parent.is_dir():
+                    norm_p = str(p_res)
             elif p_res.exists() or p_res.parent.is_dir():
                 norm_p = str(p_res)
         key = (norm_p, explicit_sha)
@@ -2816,25 +2857,14 @@ def _load_brief_meta_for_sync(
     return obj
 
 
-def _collect_pending_brief_dirs(
-    repo: Path, *, host: str, all_hosts: bool, wt_root: Path | None = None
+def _brief_dirs_from_changed_wt_paths(
+    wt: Path,
+    repo_root: Path,
+    changed_paths: list[str],
+    *,
+    host: str,
+    all_hosts: bool,
 ) -> tuple[list[str], list[str]]:
-    repo_root = repo.resolve()
-    wt = wt_root or _get_git_toplevel(repo_root)
-    status_proc = subprocess.run(
-        ["git", "-C", str(wt), "status", "--porcelain", "-z", "--untracked-files=all"],
-        capture_output=True,
-        check=False,
-    )
-    if status_proc.returncode != 0:
-        err = (
-            status_proc.stderr.decode("utf-8", "replace").strip()
-            or status_proc.stdout.decode("utf-8", "replace").strip()
-            or f"exit={status_proc.returncode}"
-        )
-        raise BriefError("git_sync_failed", f"git status 失败：{err}", exit_code=1)
-
-    changed_paths = _parse_porcelain_z_paths(status_proc.stdout)
     found: dict[str, dict] = {}
     for wt_rel in changed_paths:
         abs_p = (wt / wt_rel).resolve()
@@ -2868,6 +2898,30 @@ def _collect_pending_brief_dirs(
         pending_dirs.append(rel_dir)
         brief_ids.append(str(meta.get("brief_id") or Path(rel_dir).name))
     return pending_dirs, brief_ids
+
+
+def _collect_pending_brief_dirs(
+    repo: Path, *, host: str, all_hosts: bool, wt_root: Path | None = None
+) -> tuple[list[str], list[str]]:
+    repo_root = repo.resolve()
+    wt = wt_root or _get_git_toplevel(repo_root)
+    status_proc = subprocess.run(
+        ["git", "-C", str(wt), "status", "--porcelain", "-z", "--untracked-files=all"],
+        capture_output=True,
+        check=False,
+    )
+    if status_proc.returncode != 0:
+        err = (
+            status_proc.stderr.decode("utf-8", "replace").strip()
+            or status_proc.stdout.decode("utf-8", "replace").strip()
+            or f"exit={status_proc.returncode}"
+        )
+        raise BriefError("git_sync_failed", f"git status 失败：{err}", exit_code=1)
+
+    changed_paths = _parse_porcelain_z_paths(status_proc.stdout)
+    return _brief_dirs_from_changed_wt_paths(
+        wt, repo_root, changed_paths, host=host, all_hosts=all_hosts
+    )
 
 
 def _extract_entries_for_sync_validation(
@@ -2913,10 +2967,10 @@ def _reverify_pending_done_tasks(
     repo: Path,
     pending_dirs: list[str],
     verify_timeout: int,
-) -> tuple[list[str], str | None, int]:
+) -> tuple[list[str], str | None, int, bool, list[str]]:
     """在干净的 ``HEAD`` 修订上复验所有被测目录位于 ``wt_root`` 内的待发布 ``DONE`` 任务。
 
-    返回 ``(failed_briefs, verified_head_sha, passing_verified_count)``。
+    返回 ``(failed_briefs, verified_head_sha, passing_verified_count, verified_unborn, touched_rel_dirs)``。
     """
     candidates: list[tuple[str, Path, dict, dict, str, Path]] = []
     for rel_dir in pending_dirs:
@@ -2943,7 +2997,7 @@ def _reverify_pending_done_tasks(
         candidates.append((rel_dir, brief_dir, meta, result_data, verify_cmd, verify_cwd))
 
     if not candidates:
-        return [], None, 0
+        return [], None, 0, False, []
 
     head_proc = _run_git(wt_root, "rev-parse", "--verify", "--quiet", "HEAD")
     has_head = head_proc.returncode == 0
@@ -2956,6 +3010,7 @@ def _reverify_pending_done_tasks(
         )
     )
     failed_briefs: list[str] = []
+    touched_rel_dirs: list[str] = []
     passing_count = 0
     try:
         if has_head:
@@ -2973,6 +3028,7 @@ def _reverify_pending_done_tasks(
             rc, log_text = _execute_verify_cmd(verify_cmd, clean_cwd, verify_timeout)
             log_file = brief_dir / VERIFY_LOG_FILENAME
             _atomic_write_text(log_file, log_text)
+            touched_rel_dirs.append(rel_dir)
             if rc != 0:
                 fail_payload = {
                     **result_data,
@@ -2997,7 +3053,8 @@ def _reverify_pending_done_tasks(
             _run_git(wt_root, "worktree", "remove", "--force", str(tmp_wt))
         shutil.rmtree(tmp_wt, ignore_errors=True)
 
-    return failed_briefs, verified_head_sha, passing_count
+    verified_unborn = (not has_head) and passing_count > 0
+    return failed_briefs, verified_head_sha, passing_count, verified_unborn, touched_rel_dirs
 
 
 def _sync(args: argparse.Namespace) -> tuple[dict, int]:
@@ -3029,8 +3086,48 @@ def _sync(args: argparse.Namespace) -> tuple[dict, int]:
         )
 
     # 1. 先 fetch + pull --rebase --autostash，使本地 HEAD 先包含远端最新代码
+    unpushed_dirs_after_pull: list[str] = []
     has_remote_branch = _fetch_remote_branch(repo, eff.remote, eff.branch)
     if has_remote_branch:
+        rem_ref = f"refs/remotes/{eff.remote}/{eff.branch}"
+        has_head_before_pull = (
+            _run_git(wt_root, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
+        )
+        rem_was_ancestor = True
+        pre_unpushed_dirs: list[str] = []
+        if has_head_before_pull:
+            rem_was_ancestor = (
+                _run_git(wt_root, "merge-base", "--is-ancestor", rem_ref, "HEAD").returncode
+                == 0
+            )
+            if not rem_was_ancestor:
+                diff_proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(wt_root),
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        f"{rem_ref}..HEAD",
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if diff_proc.returncode == 0 and diff_proc.stdout:
+                    wt_paths = [
+                        tok.decode("utf-8", "surrogateescape")
+                        for tok in diff_proc.stdout.split(b"\x00")
+                        if tok
+                    ]
+                    pre_unpushed_dirs, _ = _brief_dirs_from_changed_wt_paths(
+                        wt_root,
+                        repo,
+                        wt_paths,
+                        host=eff.host,
+                        all_hosts=all_hosts,
+                    )
+
         pull_proc = _run_git(
             wt_root, "pull", "--rebase", "--autostash", eff.remote, eff.branch
         )
@@ -3041,6 +3138,8 @@ def _sync(args: argparse.Namespace) -> tuple[dict, int]:
                 f"git pull --rebase --autostash {eff.remote} {eff.branch} 失败：{_git_err_detail(pull_proc)}",
                 exit_code=1,
             )
+        if not rem_was_ancestor and pre_unpushed_dirs:
+            unpushed_dirs_after_pull = pre_unpushed_dirs
 
     _ensure_on_target_branch(repo, eff.branch)
     pending_dirs, brief_ids = _collect_pending_brief_dirs(
@@ -3064,10 +3163,26 @@ def _sync(args: argparse.Namespace) -> tuple[dict, int]:
             resolve_relative_to_repo=True,
         )
 
-    # 3. 在干净 HEAD 修订上复验延迟 DONE 任务（防止未提交本地改动伪造 DONE）
-    failed_briefs, verified_head_sha, passing_verified_count = (
-        _reverify_pending_done_tasks(eff, wt_root, repo, pending_dirs, verify_timeout)
-    )
+    # 3. 在干净 HEAD 修订上复验延迟 DONE 任务（含本次 pull --rebase 合入新代码的未推送 DONE）
+    verify_dirs = sorted(set(pending_dirs) | set(unpushed_dirs_after_pull))
+    (
+        failed_briefs,
+        verified_head_sha,
+        passing_verified_count,
+        verified_unborn,
+        touched_rel_dirs,
+    ) = _reverify_pending_done_tasks(eff, wt_root, repo, verify_dirs, verify_timeout)
+    if touched_rel_dirs:
+        pending_set = set(pending_dirs)
+        for rel_dir in touched_rel_dirs:
+            if rel_dir not in pending_set:
+                pending_dirs.append(rel_dir)
+                pending_set.add(rel_dir)
+                meta = _read_optional_json_dict(repo / rel_dir / META_FILENAME, "invalid_meta")
+                brief_ids.append(
+                    str((meta or {}).get("brief_id") or Path(rel_dir).name)
+                )
+        pending_dirs.sort()
 
     # 4. 批量提交 pending_dirs（复验失败的任务已改写为 VERIFY_FAILED 并移除 DONE）
     created_commit = False
@@ -3105,23 +3220,32 @@ def _sync(args: argparse.Namespace) -> tuple[dict, int]:
     for attempt in range(2):
         _ensure_on_target_branch(repo, eff.branch)
         has_remote_branch = _fetch_remote_branch(repo, eff.remote, eff.branch)
-        if has_remote_branch and verified_head_sha and passing_verified_count > 0:
-            rem_proc = _run_git(
-                wt_root, "rev-parse", f"refs/remotes/{eff.remote}/{eff.branch}"
-            )
-            rem_sha = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
-            if rem_sha:
-                anc = _run_git(
-                    wt_root, "merge-base", "--is-ancestor", rem_sha, verified_head_sha
+        if has_remote_branch and passing_verified_count > 0:
+            if verified_unborn:
+                if created_commit:
+                    _run_git(wt_root, "update-ref", "-d", f"refs/heads/{eff.branch}")
+                raise BriefError(
+                    "verify_base_changed",
+                    f"空仓复验后远端 {eff.remote}/{eff.branch} 已出现新分支，拒绝发布未基于远端复验的 DONE，请重新执行 npc brief sync",
+                    exit_code=1,
                 )
-                if anc.returncode != 0:
-                    if created_commit:
-                        _run_git(wt_root, "reset", "--mixed", verified_head_sha)
-                    raise BriefError(
-                        "verify_base_changed",
-                        f"复验后远端 {eff.remote}/{eff.branch} 已推进至未参与复验的提交 {rem_sha[:8]}（已复验 HEAD {verified_head_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 npc brief sync",
-                        exit_code=1,
+            if verified_head_sha:
+                rem_proc = _run_git(
+                    wt_root, "rev-parse", f"refs/remotes/{eff.remote}/{eff.branch}"
+                )
+                rem_sha = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
+                if rem_sha:
+                    anc = _run_git(
+                        wt_root, "merge-base", "--is-ancestor", rem_sha, verified_head_sha
                     )
+                    if anc.returncode != 0:
+                        if created_commit:
+                            _run_git(wt_root, "reset", "--mixed", verified_head_sha)
+                        raise BriefError(
+                            "verify_base_changed",
+                            f"复验后远端 {eff.remote}/{eff.branch} 已推进至未参与复验的提交 {rem_sha[:8]}（已复验 HEAD {verified_head_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 npc brief sync",
+                            exit_code=1,
+                        )
         if has_remote_branch:
             pull_proc = _run_git(
                 wt_root, "pull", "--rebase", "--autostash", eff.remote, eff.branch

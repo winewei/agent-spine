@@ -5096,3 +5096,188 @@ def test_brief_sync_reverifies_deferred_done_on_clean_head(
     assert code == 0
     assert remote_ok["status"] == "DONE"
     assert remote_ok["done"] is True
+
+
+def test_auto_outside_cwd_relative_paths_sync_and_inspect_full(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo_a = clones["host-a"]
+
+    outside_work = tmp_path / "outside-work"
+    outside_work.mkdir()
+    (outside_work / "local_note.txt").write_text("note in outside cwd\n", encoding="utf-8")
+    (outside_work / "local_out.md").write_text("# Outside Output\nok\n", encoding="utf-8")
+    monkeypatch.chdir(outside_work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "outside-rel-plain",
+            "--summary",
+            "仓外相对路径不应被 sync 误杀",
+            "--path",
+            "local_note.txt",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert str((outside_work / "local_note.txt").resolve()) in pack_out["paths"]
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "仓外相对 RESULT 输出",
+            "--result-md",
+            "local_out.md",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["paths"] == [str((outside_work / "local_out.md").resolve())]
+
+    # sync succeeds (does NOT mis-resolve local_note.txt / local_out.md inside repo_a)
+    code, synced = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert synced["synced"] is True
+
+    # inspect --full from a completely different directory still reads local_out.md
+    another_dir = tmp_path / "another-dir"
+    another_dir.mkdir()
+    monkeypatch.chdir(another_dir)
+    monkeypatch.setenv("NPC_BRIEF_HOST", "host-a")
+    code, full_text, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            pack_out["brief_id"],
+            "--full",
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_text == "# Outside Output\nok\n"
+
+
+def test_brief_sync_reverifies_unpushed_done_after_pull_rebase(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+
+    # Initial committed state passes verify
+    (repo_a / "code.txt").write_text("good", encoding="utf-8")
+    _git(repo_a, "add", "code.txt")
+    _git(repo_a, "commit", "-m", "good code")
+    _git(repo_a, "push", "origin", "main")
+    monkeypatch.chdir(repo_a)
+
+    verify_cmd = "python3 -c 'import pathlib; assert pathlib.Path(\"code.txt\").read_text() == \"good\"'"
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "rebase-reverify",
+            "--summary",
+            "断网已 commit 后远端变基破坏需复验",
+            "--verify",
+            verify_cmd,
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, _ = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "本地通过",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # First sync commits locally, then push fails
+    real_run = subprocess.run
+
+    def _fail_push(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "push" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "simulated push failure")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fail_push)
+    code, err1 = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err1["error"] == "git_sync_failed"
+
+    # Meanwhile host-b pushes a commit that breaks code.txt on remote
+    monkeypatch.setattr(subprocess, "run", real_run)
+    _git(repo_b, "pull", "origin", "main")
+    (repo_b / "code.txt").write_text("broken", encoding="utf-8")
+    _git(repo_b, "add", "code.txt")
+    _git(repo_b, "commit", "-m", "break code on remote")
+    _git(repo_b, "push", "origin", "main")
+
+    # Second sync pulls remote's breaking commit, re-verifies unpushed DONE -> VERIFY_FAILED (exit 1)
+    code, sync2 = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert sync2["ok"] is False
+    assert sync2["error"] == "verify_failed"
+    assert sync2["failed_briefs"] == [pack_out["brief_id"]]
+    assert sync2["synced"] is True
+    assert not (Path(pack_out["brief_dir"]) / "DONE").exists()
+    res_local = json.loads((Path(pack_out["brief_dir"]) / "RESULT.json").read_text(encoding="utf-8"))
+    assert res_local["status"] == "VERIFY_FAILED"
