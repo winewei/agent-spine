@@ -161,6 +161,36 @@ session_dir = ".kimi/sessions/{proj_key}"  # 可选：相对 home 的 session �
 
 ---
 
+## 单任务交接与跨机器同步配置（`[brief]`，v1.10，可选）
+
+`npc brief`（`pack` / `record` / `inspect`）不依赖 `openspec` 或 `npc init`，默认纯本地运行（`sync_mode = "none"`，写入 `~/task_log/<proj_key>/briefs/<task_id>/`，不调用 `git`）。如果需要跨会话或跨机器共用一个独立的 Git 任务仓库，可以在配置里加上 `[brief]` 段：
+
+```toml
+[brief]
+repo_path = "/path/to/tasks-repo"                   # 可选；省略则保存在本地 task_log/<proj_key>/briefs
+host = "node-a"                                     # 可选；省略则取归一化后的短主机名
+layout = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"  # 可选；仓内默认目录结构，本地默认 "{task_id}"
+sync_mode = "none"                                  # none（默认）| rebase-push | branch-mr
+remote = "origin"                                   # 可选；默认 origin
+branch = "main"                                     # 可选；默认 main
+mesh_file = "/path/to/mesh.json"                    # 可选；只在传了 --to 时用于判断跨机器任务
+timezone = "local"                                  # 可选；local（默认）| UTC | IANA 时区（如 Asia/Shanghai）
+```
+
+| 字段 | 说明 |
+|---|---|
+| `repo_path` | 独立任务 Git 仓库的本地路径；省略则只写本机 `task_log` |
+| `host` | 按机器名分目录时使用的短名称，会自动归一化为 `[a-z0-9._-]` |
+| `layout` | 相对路径模板，禁止 `..` 和绝对路径；可用占位符：`host`、`yyyy`、`mm`、`yyyy_mm`、`yyyy_mm_dd`、`proj_key`、`task_id`（必须包含 `{task_id}`） |
+| `sync_mode` | `none`：纯本地文件，不调用 git；`rebase-push`：读写前先 `fetch + pull --rebase --autostash`，写完只用 `commit --only` 提交当前任务目录并推送，标记完成并发布 `DONE` 前会检查远端分支是否已被别人更新；`branch-mr`：推独立分支 `task/<host>/<task_id>` 并生成 GitHub PR / GitLab MR 创建链接，结束后切回原分支 |
+| `remote` / `branch` | 同步目标远端和分支名（禁止以 `-` 开头） |
+| `mesh_file` | 可选的机器列表 JSON；只在同时传 `--to` 时用于判断目标是不是另一台机器 |
+| `timezone` | 统一 `task_id`、日期目录以及 `created_at`/`recorded_at`/`DONE` 的时区，支持 `local`、`UTC` 或合法 IANA 时区名，避免不同时区的机器把任务放进不同日期目录 |
+
+**覆盖优先级**：`CLI 参数 > NPC_BRIEF_* 环境变量 > config.toml > 内置默认`。环境变量包括：`NPC_BRIEF_REPO`、`NPC_BRIEF_HOST`、`NPC_BRIEF_LAYOUT`、`NPC_BRIEF_SYNC_MODE`、`NPC_BRIEF_REMOTE`、`NPC_BRIEF_BRANCH`、`NPC_BRIEF_MESH_FILE`、`NPC_BRIEF_TIMEZONE`（全局配置目录受 `NPC_CONFIG_HOME` 控制）。完整子命令参数与退出码说明见 [cli.md](cli.md) 末尾的 `npc brief` 章节。
+
+---
+
 ## 经验层配置（`[experience]`，v1.8，可选）
 
 把已归档且 review 通过的 change 轨迹提交到本机 OpenViking 抽取为可复用规则，并在下一个 change 的 implement / fix prompt 注入最相关的几条。**默认关闭**；启用前先按 [experience.md](experience.md) 安装并运行 OpenViking。这是旁路增强：server 不可用只会让 prompt 少一段，任何 phase 都不会因它失败。
