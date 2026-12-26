@@ -2489,3 +2489,21 @@ npc brief sync [--repo-path P] [--host H] [--remote R] [--branch B] [--timezone 
 - 默认仅纳入 `meta.host == eff.host`（归一化后相等）的任务目录，绝不误提交仓库内其他无关文件或他机目录；`--all-hosts` 纳入全部合法 brief 任务目录。
 - `--dry-run` 仅预览待同步任务目录（不做任何 Git 写操作或网络请求）；非 `--dry-run` 时先 `git commit --only` 批量提交，再 `fetch` + `pull --rebase --autostash` 并按需 `push`（上次断网已提交未推送的提交会在下次 `sync` 自动补推，最多重试 2 次）。
 - stdout：`{"ok": true, "dry_run": false, "host", "repo_path", "pulled", "synced", "pending_count", "synced_briefs", "sync_commit", "sync_branch"}`。
+
+## 动态目标依赖图与三级校准：`npc goal`
+
+在远程 OpenViking 项目目录 `viking://resources/projects/<project>/`（或 `--local-dir` 指定的本地目录）下维护 `goal.json`、`goal.md`、`dag.json`、`steering.jsonl` 和 `live-memory.md`。所有子命令输出单行 JSON。
+
+通用参数：`--project`（必填）、`--local-dir`（默认读 `NPC_GOAL_LOCAL_DIR`，启用后不发网络请求）、`--base-url`、`--api-key`、`--timeout-ms`（默认 `5000`）、`--config`。远程模式复用 `[experience]` 的 `env_file` / `base_url` / `api_key_env` 解析规则。
+
+退出码：`0` 成功；`1` 版本冲突、重复初始化、重复处理或网络与运行错误；`2` 参数错误、依赖环、未知依赖或权限不足；`3` 目标未初始化、节点或信号不存在。
+
+### 子命令
+
+- `npc goal init`：初始化 `goal.json`（`goal_rev=1`）、`goal.md`、`dag.json` 和 `live-memory.md`。必填 `--intent`，可选 `--stage exploring|executing`、`--redline`（可重复）、`--assumption`（JSON 或 `ID:描述|停止条件`，可重复）、`--assumptions-json`、`--dag-json` / `--dag-file`、`--actor`（仅 `human`）、`--force`。
+- `npc goal update`：按 `--expect-rev` 更新目标卡，不匹配返回 `rev_conflict`。`--intent`、`--redline`、`--clear-redlines`、`--release-hold` 仅允许 `--actor human` 使用；可同时修改 `--stage`、`--assumption`、`--assumptions-json` 或记录 `--reject-path` / `--reject-reason`。
+- `npc goal dag`：无修改参数时返回当前 `nodes` 与 `ready`；支持 `--json` / `--file`（加 `--merge` 按 `id` 合并）、`--add-node`、`--invalidate`。写入前检查节点 `id` 唯一、依赖存在且无环。
+- `npc goal node`：按 `--id` 更新 `--status`（`pending|active|done|invalidated|blocked`）、`--note`，或通过 `--fact`（可重复）向 `live-memory.md` 追加带时间戳的事实行。
+- `npc goal steer`：向 `steering.jsonl` 追加 `nudge`、`drift_check` 或 `hard_hold` 信号（必填 `--message` 或 `--summary`），可选 `--broken-assumption`、`--dag-patch` / `--dag-patch-file`、`--dedupe-key`（未处理信号中存在相同键时直接返回 `deduped: true`）。
+- `npc goal status`：返回 `goal_rev`、`stage`、`intent`、`redlines`、`assumptions`、`rejected_paths`、`nodes`、`ready`、`unconsumed_signals` 与 `next_action`（按 `hold` > `decide` > `advance` > `completed` > `idle` 判定）。传 `--include-memory` 时附带 `live_memory`。
+- `npc goal decide`：按 `--signal-id` 执行 `--accept` 或 `--dismiss`（驳回时必填 `--reason`）。`hard_hold` 仅允许 `--actor human` 处理。采纳时先按 `broken_assumption` 和 `dag_patch.invalidate` 将未完成节点标为 `invalidated`，再应用 `update_nodes`、`add_nodes` 并校验无环，最后记录 `rejected_paths` 与决策日志。
