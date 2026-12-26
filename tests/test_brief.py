@@ -4344,6 +4344,60 @@ def test_verify_cwd_uses_linked_worktree_for_subagent_and_thread(tmp_path: Path,
         assert code == 0 and ok_rec["status"] == "DONE" and ok_rec["verify_rc"] == 0
 
 
+def test_verify_cwd_maps_subdir_into_linked_worktree(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "main-repo"
+    pkg = repo / "pkg"
+    pkg.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "u@test.local")
+    _git(repo, "config", "user.name", "U")
+    (pkg / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo, "add", "pkg/check.py")
+    _git(repo, "commit", "-m", "init subdir")
+
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-b", "feat/wt-subdir", str(wt))
+    wt_pkg = wt / "pkg"
+    log_dir = tmp_path / "log"
+
+    for mode in ("subagent", "thread"):
+        monkeypatch.chdir(pkg)
+        code, packed = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", f"wt-sub-{mode}", "--summary", "子目录 worktree 映射",
+                "--mode", mode, "--verify", "python3 check.py",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+        target_brief = packed["brief_path"] or packed["brief_id"]
+
+        # 在 linked worktree 根目录执行 record：必须映射至 wt/pkg 而非 repo/pkg 或 wt 根
+        monkeypatch.chdir(wt)
+        (wt_pkg / "check.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        code, fail_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "未修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 1 and fail_rec["error"] == "verify_failed" and fail_rec["verify_rc"] == 1
+
+        (wt_pkg / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        code, ok_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "已修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and ok_rec["status"] == "DONE" and ok_rec["verify_rc"] == 0
+
+
 def test_subagent_record_inherits_sync_mode_none_under_rebase_push_config(tmp_path: Path, monkeypatch, capsys):
     _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
     tasks_repo = clones["host-a"]

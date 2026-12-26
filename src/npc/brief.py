@@ -2133,7 +2133,8 @@ def _git_worktree_info(path: Path) -> tuple[Path, Path] | None:
         return None
     toplevel = Path(lines[0]).resolve()
     common_raw = Path(lines[1])
-    common_dir = common_raw.resolve() if common_raw.is_absolute() else (toplevel / common_raw).resolve()
+    # git rev-parse --git-common-dir 在子目录下返回相对 cur 的路径，而非相对 toplevel
+    common_dir = common_raw.resolve() if common_raw.is_absolute() else (cur / common_raw).resolve()
     return toplevel, common_dir
 
 
@@ -2220,8 +2221,6 @@ def _resolve_verify_cwd(meta: dict, eff: EffectiveBriefConfig) -> Path:
                 return rebased
             return eff.repo_path.resolve()
     cur_cwd = Path.cwd().resolve()
-    if meta.get("mode") == "subagent" and cur_cwd.is_dir():
-        return cur_cwd
     if isinstance(raw_cwd, str) and raw_cwd.strip() and Path(raw_cwd).is_dir():
         orig_cwd = Path(raw_cwd).expanduser().resolve()
         if orig_cwd != cur_cwd:
@@ -2234,6 +2233,8 @@ def _resolve_verify_cwd(meta: dict, eff: EffectiveBriefConfig) -> Path:
                     return cur_wt[0]
                 rebased = cur_wt[0] / rel_sub
                 return rebased if rebased.is_dir() else cur_wt[0]
+        if meta.get("mode") == "subagent" and cur_cwd.is_dir():
+            return cur_cwd
         return Path(raw_cwd)
     return cur_cwd
 
