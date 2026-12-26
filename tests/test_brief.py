@@ -4601,3 +4601,91 @@ def test_record_outside_cwd_relative_result_md_sha_anchors_to_repo(tmp_path: Pat
     )
     assert code == 0
     assert full_text == "# Historical Repo Result v1\n"
+
+
+def test_outside_cwd_relative_side_branch_sha_rejected_when_syncing(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo = clones["host-a"]
+
+    # Create a side-branch commit NOT merged into main
+    _git(repo, "checkout", "-b", "side-only")
+    (repo / "RESULT.md").write_text("# Unmerged Side Branch Result\n", encoding="utf-8")
+    _git(repo, "add", "RESULT.md")
+    _git(repo, "commit", "-m", "side-only result")
+    side_sha = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+
+    outside = tmp_path / "outside-cwd"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+
+    # pack --sync with relative RESULT.md@<side_sha> from outside cwd -> rejected
+    code, err_pack = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "side-sha-pack",
+            "--summary",
+            "旁支未合入 SHA 校验",
+            "--path",
+            f"RESULT.md@{side_sha}",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+            "--sync",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err_pack["error"] == "unsynced_repo_path"
+
+    # First pack cleanly, then record --sync with relative RESULT.md@<side_sha> -> rejected
+    code, pack_ok = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "side-sha-rec",
+            "--summary",
+            "record 旁支未合入 SHA 校验",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, err_rec = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_ok["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "试图引用旁支 SHA",
+            "--result-md",
+            f"RESULT.md@{side_sha}",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+            "--sync",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err_rec["error"] == "unsynced_repo_path"

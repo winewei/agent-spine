@@ -1466,6 +1466,22 @@ def _build_spawn_message(
     return "\n".join(lines)
 
 
+def _match_repo_relative_sha(
+    repo_root: Path, p_str: str, explicit_sha: str, p_res: Path
+) -> str | None:
+    rel_norm = _normalize_rel_posix(p_str)
+    if rel_norm is None:
+        return None
+    in_sha = (
+        _run_git(repo_root, "cat-file", "-e", f"{explicit_sha}:{rel_norm}").returncode
+        == 0
+    )
+    in_repo_wt = (repo_root / rel_norm).exists() and not p_res.exists()
+    if in_sha or in_repo_wt:
+        return rel_norm
+    return None
+
+
 def _validate_synced_repo_paths(
     eff: EffectiveBriefConfig,
     raw_paths: list[str],
@@ -1494,7 +1510,14 @@ def _validate_synced_repo_paths(
         p = Path(p_str).expanduser()
         p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
         if not p_res.is_relative_to(repo_root) or p_res == repo_root:
-            continue
+            if explicit_sha is not None and not p.is_absolute():
+                matched_rel = _match_repo_relative_sha(
+                    repo_root, p_str, explicit_sha, p_res
+                )
+                if matched_rel is not None:
+                    p_res = (repo_root / matched_rel).resolve()
+            if not p_res.is_relative_to(repo_root) or p_res == repo_root:
+                continue
         if p_res.is_relative_to(brief_root):
             continue
 
@@ -1833,17 +1856,13 @@ def _normalize_synced_repo_path_entries(
             if is_active:
                 norm_p = p_res.relative_to(repo_root).as_posix()
         elif explicit_sha is not None and not p.is_absolute():
-            rel_norm = _normalize_rel_posix(p_str)
-            if repo_root is not None and rel_norm is not None:
-                in_sha = (
-                    _run_git(repo_root, "cat-file", "-e", f"{explicit_sha}:{rel_norm}").returncode
-                    == 0
-                )
-                in_repo_wt = (repo_root / rel_norm).exists() and not p_res.exists()
-                if in_sha or in_repo_wt:
-                    norm_p = rel_norm
-                elif p_res.exists() or p_res.parent.is_dir():
-                    norm_p = str(p_res)
+            matched_rel = (
+                _match_repo_relative_sha(repo_root, p_str, explicit_sha, p_res)
+                if repo_root is not None
+                else None
+            )
+            if matched_rel is not None:
+                norm_p = matched_rel
             elif p_res.exists() or p_res.parent.is_dir():
                 norm_p = str(p_res)
         key = (norm_p, explicit_sha)
