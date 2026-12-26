@@ -79,12 +79,36 @@ class LocalStore:
             raise GoalError("lock_busy", str(e), 1) from e
 
 
+def _is_expired(doc: dict | None) -> bool:
+    exp = doc.get("expires_at") if doc else None
+    return isinstance(exp, (int, float)) and not isinstance(exp, bool) and time.time() > exp
+
+
 class VikingStore:
     """远程 OpenViking HTTP 存储（仅复用 experience.Client）。"""
 
     def __init__(self, client: experience.Client, project: str) -> None:
         self.client = client
         self.prefix = f"viking://resources/projects/{project}"
+        self._held_lock: dict | None = None
+
+    def _is_meta(self, filename: str) -> bool:
+        return filename == LOCK_FILE or filename.startswith("_goal_evict_")
+
+    def _ensure_lease(self) -> None:
+        held = self._held_lock
+        if held is None:
+            return
+        now_m = time.monotonic()
+        cur = _load_json(self, LOCK_FILE) if now_m < held["exp_mono"] else None
+        if not cur or cur.get("token") != held["token"]:
+            raise GoalError("lock_lost", "项目远程锁已失效，放弃写入", 1)
+        if now_m >= held["renew_at_mono"]:
+            lease = held["lease_sec"]
+            payload = {"token": held["token"], "owner": held["owner"], "expires_at": time.time() + lease}
+            self._write(LOCK_FILE, json.dumps(payload) + "\n", "replace")
+            now_m = time.monotonic()
+            held["renew_at_mono"], held["exp_mono"] = now_m + lease * 0.5, now_m + lease * 0.9
 
     def read_text(self, filename: str) -> str | None:
         uri = f"{self.prefix}/{filename}"
@@ -98,6 +122,8 @@ class VikingStore:
         return result if isinstance(result, str) else None
 
     def _write(self, filename: str, content: str, mode: str) -> None:
+        if not self._is_meta(filename):
+            self._ensure_lease()
         try:
             self.client.post("/api/v1/content/write", {"uri": f"{self.prefix}/{filename}", "content": content, "mode": mode, "wait": False})
         except experience.ExperienceError as e:
@@ -110,6 +136,8 @@ class VikingStore:
         self._write(filename, content, "append")
 
     def delete_file(self, filename: str) -> None:
+        if not self._is_meta(filename):
+            self._ensure_lease()
         try:
             self.client.delete("/api/v1/fs", params={"uri": f"{self.prefix}/{filename}", "recursive": "false", "wait": "false"})
         except experience.ExperienceError as e:
@@ -129,40 +157,56 @@ class VikingStore:
     @contextlib.contextmanager
     def lock(self, owner: str, wait_sec: float = 10.0, ttl_sec: float = 30.0) -> Iterator[None]:
         token = secrets.token_hex(8)
+        lease_sec = max(ttl_sec, (self.client.timeout_ms / 1000.0) * 4.0)
         deadline = time.monotonic() + max(0.0, wait_sec)
         acquired = False
         evict_files: list[str] = []
         try:
             while True:
-                if self._try_create(LOCK_FILE, {"token": token, "owner": owner, "expires_at": time.time() + ttl_sec}):
+                if self._try_create(LOCK_FILE, {"token": token, "owner": owner, "expires_at": time.time() + lease_sec}):
+                    now_m = time.monotonic()
+                    self._held_lock = {
+                        "token": token, "owner": owner, "lease_sec": lease_sec,
+                        "renew_at_mono": now_m + lease_sec * 0.5, "exp_mono": now_m + lease_sec * 0.9,
+                    }
                     acquired = True
                     break
                 cur = None
                 with contextlib.suppress(GoalError):
                     cur = _load_json(self, LOCK_FILE)
-                exp = cur.get("expires_at") if cur else None
                 stale_tok = cur.get("token") if cur else None
-                if (
-                    isinstance(exp, (int, float))
-                    and not isinstance(exp, bool)
-                    and time.time() > exp
-                    and isinstance(stale_tok, str)
-                    and LOCK_TOKEN_RE.fullmatch(stale_tok)
-                ):
-                    evict_name = f"_goal_evict_{stale_tok}.json"
-                    if self._try_create(evict_name, {"by": token}):
-                        evict_files.append(evict_name)
-                        recheck = None
+                evicted = False
+                if _is_expired(cur) and isinstance(stale_tok, str) and LOCK_TOKEN_RE.fullmatch(stale_tok):
+                    gen, stale_evicts = 0, []
+                    while time.monotonic() < deadline:
+                        evict_name = f"_goal_evict_{stale_tok}_{gen}.json"
+                        if self._try_create(evict_name, {"by": token, "expires_at": time.time() + lease_sec}):
+                            evict_exp_mono = time.monotonic() + lease_sec * 0.8
+                            evict_files.extend(stale_evicts)
+                            evict_files.append(evict_name)
+                            recheck = None
+                            with contextlib.suppress(GoalError):
+                                recheck = _load_json(self, LOCK_FILE)
+                            if time.monotonic() < evict_exp_mono and recheck and recheck.get("token") == stale_tok:
+                                self.delete_file(LOCK_FILE)
+                            evicted = True
+                            break
+                        ev_cur = None
                         with contextlib.suppress(GoalError):
-                            recheck = _load_json(self, LOCK_FILE)
-                        if recheck and recheck.get("token") == stale_tok:
-                            self.delete_file(LOCK_FILE)
-                        continue
+                            ev_cur = _load_json(self, evict_name)
+                        if _is_expired(ev_cur):
+                            stale_evicts.append(evict_name)
+                            gen += 1
+                            continue
+                        break
+                if evicted:
+                    continue
                 if time.monotonic() >= deadline:
                     raise GoalError("lock_busy", "项目远程锁繁忙，请稍后重试", 1)
                 time.sleep(0.05)
             yield
         finally:
+            self._held_lock = None
             if acquired:
                 with contextlib.suppress(GoalError):
                     cur = _load_json(self, LOCK_FILE)

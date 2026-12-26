@@ -416,3 +416,65 @@ def test_viking_stale_lock_eviction_race(tmp_path: Path, monkeypatch, capsys) ->
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_viking_evict_gen_and_lease_guard(tmp_path: Path, monkeypatch, capsys) -> None:
+    import pytest
+
+    api_key = "test-key-lease"
+    server, store, mu, thread = _start_mock_viking(api_key)
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        non_git = tmp_path / "plain-lease"
+        non_git.mkdir()
+        monkeypatch.chdir(non_git)
+        monkeypatch.delenv("NPC_GOAL_LOCAL_DIR", raising=False)
+        monkeypatch.setenv("OPENVIKING_BASE_URL", base_url)
+        monkeypatch.setenv("OPENVIKING_API_KEY", api_key)
+
+        base = ["--project", "lease-proj"]
+        code, _ = _run_cli(["goal", "init", *base, "--intent", "旧目标"], capsys)
+        assert code == 0
+
+        # 1. 遗留的已过期锁和 _0.json 回收凭证，应自动递增到 _1.json 恢复并清理
+        with mu:
+            store["viking://resources/projects/lease-proj/_goal_lock.json"] = json.dumps(
+                {"token": "deadbeef00000003", "owner": "dead", "expires_at": time.time() - 10}
+            )
+            store["viking://resources/projects/lease-proj/_goal_evict_deadbeef00000003_0.json"] = json.dumps(
+                {"by": "deadbeef00000004", "expires_at": time.time() - 5}
+            )
+        code, res = _run_cli(["goal", "update", *base, "--expect-rev", "1", "--stage", "executing"], capsys)
+        assert code == 0 and res["goal_rev"] == 2
+        with mu:
+            assert not any(k.endswith("/_goal_lock.json") or "/_goal_evict_" in k for k in store)
+
+        # 2. 短 TTL 下多步操作自动续期可成功
+        vs = goal_mod.VikingStore(goal_mod.experience.Client(base_url, api_key, 50), "lease-proj")
+        with vs.lock("renew-test", ttl_sec=0.3):
+            time.sleep(0.18)
+            vs.write_text("live-memory.md", "# renewed\n")
+            with mu:
+                refreshed = json.loads(store["viking://resources/projects/lease-proj/_goal_lock.json"])
+            assert refreshed["expires_at"] > time.time()
+
+        # 3. 持锁期间锁被外部替换时，写业务文件抛 lock_lost 且不覆盖新数据
+        goal_uri = "viking://resources/projects/lease-proj/goal.json"
+        with mu:
+            before = store[goal_uri]
+        with pytest.raises(goal_mod.GoalError) as exc_info:
+            with vs.lock("stolen-test", ttl_sec=0.3):
+                with mu:
+                    store["viking://resources/projects/lease-proj/_goal_lock.json"] = json.dumps(
+                        {"token": "otherholder1234", "owner": "other", "expires_at": time.time() + 30}
+                    )
+                vs.write_text("goal.json", '{"intent":"corrupt"}\n')
+        assert exc_info.value.code == "lock_lost" and exc_info.value.exit_code == 1
+        with mu:
+            assert store[goal_uri] == before
+            assert json.loads(store["viking://resources/projects/lease-proj/_goal_lock.json"])["token"] == "otherholder1234"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
