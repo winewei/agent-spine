@@ -4282,12 +4282,18 @@ def test_brief_goal_http_end_to_end_and_soft_degrade(tmp_path: Path, monkeypatch
         thread.join(timeout=2)
 
     code, r_deg = _run_json(
-        ["brief", "record", "--brief", p3["brief_path"], "--status", "DONE", "--summary", "远端挂了也能交"],
+        [
+            "brief", "record", "--brief", p3["brief_path"], "--status", "DONE",
+            "--summary", "远端挂了也能交", "--fact", "离线保留现场事实",
+        ],
         capsys=capsys,
     )
     assert code == 0 and r_deg["ok"] is True
     assert r_deg["goal_synced"] is False
     assert r_deg.get("goal_sync_warning")
+    assert r_deg["facts"] == ["离线保留现场事实"]
+    deg_result_json = json.loads(Path(r_deg["result_json_path"]).read_text(encoding="utf-8"))
+    assert deg_result_json["facts"] == ["离线保留现场事实"]
 
 
 def test_verify_cwd_uses_linked_worktree_for_subagent_and_thread(tmp_path: Path, monkeypatch, capsys):
@@ -4651,5 +4657,85 @@ def test_brief_pack_failure_leaves_goal_node_pending(tmp_path: Path, monkeypatch
     assert code == 0
     assert next(n for n in st["nodes"] if n["id"] == "step-1")["status"] == "pending"
     assert st["ready"] == ["step-1"]
+
+
+def test_brief_pack_persists_non_secret_goal_config_for_record(tmp_path: Path, monkeypatch, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "test_goal_helper_cfg", Path(__file__).with_name("test_goal.py")
+    )
+    assert spec and spec.loader
+    tg_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tg_mod)
+    _start_mock_viking = tg_mod._start_mock_viking
+
+    api_key = "secret-key-not-in-meta"
+    server_a, store_a, mu_a, thread_a = _start_mock_viking(api_key)
+    port_a = server_a.server_address[1]
+    env_file = tmp_path / "ov.env"
+    env_file.write_text(f"OPENVIKING_API_KEY={api_key}\n", encoding="utf-8")
+    custom_cfg = tmp_path / "custom.toml"
+    custom_cfg.write_text(
+        f'[experience]\nbase_url = "http://127.0.0.1:{port_a}"\nenv_file = "{env_file}"\n',
+        encoding="utf-8",
+    )
+    work = tmp_path / "plain"
+    work.mkdir()
+    log_dir = tmp_path / "log"
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("NPC_GOAL_LOCAL_DIR", raising=False)
+    monkeypatch.delenv("OPENVIKING_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENVIKING_API_KEY", raising=False)
+
+    try:
+        dag = [{"id": "n-cfg", "kind": "execute", "title": "配置复用节点"}]
+        code, _ = _run_json(
+            [
+                "goal", "init", "--project", "cfg-proj", "--intent", "验证配置复用",
+                "--config", str(custom_cfg), "--base-url", f"http://127.0.0.1:{port_a}",
+                "--api-key", api_key, "--dag-json", json.dumps(dag, ensure_ascii=False),
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+
+        code, packed = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", "cfg-reuse", "--summary", "带 config 打包",
+                "--project", "cfg-proj", "--node", "n-cfg", "--config", str(custom_cfg),
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+        meta_text = Path(packed["meta_json_path"]).read_text(encoding="utf-8")
+        assert api_key not in meta_text
+        meta = json.loads(meta_text)
+        assert meta["goal_config_path"] == str(custom_cfg.resolve())
+        assert meta["goal_base_url"] == f"http://127.0.0.1:{port_a}"
+
+        # record 不传 --config，且环境变量指向不可达端口与错误密钥，仍须复用 meta 中的非敏感配置成功回写服务 A
+        code, rec = _run_json(
+            [
+                "brief", "record", "--brief", packed["brief_path"],
+                "--status", "DONE", "--summary", "自动命中服务 A",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and rec["goal_synced"] is True and rec["node_status"] == "done"
+
+        code, st = _run_json(
+            [
+                "goal", "status", "--project", "cfg-proj",
+                "--base-url", f"http://127.0.0.1:{port_a}", "--api-key", api_key,
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and next(n for n in st["nodes"] if n["id"] == "n-cfg")["status"] == "done"
+    finally:
+        server_a.shutdown()
+        server_a.server_close()
+        thread_a.join(timeout=2)
 
 

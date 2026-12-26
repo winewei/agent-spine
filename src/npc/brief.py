@@ -1676,12 +1676,20 @@ def _pack(args: argparse.Namespace) -> dict:
     packed_goal_rev: int | None = None
     goal_header_md: str = ""
     goal_store: _goal.LocalStore | _goal.VikingStore | None = None
+    goal_config_raw = _arg_opt(args, "config")
+    goal_config_path: str | None = None
+    goal_base_url: str | None = None
     if project:
+        goal_config_path = (
+            str(Path(goal_config_raw).expanduser().resolve())
+            if goal_config_raw
+            else None
+        )
         try:
             proj_name, goal_store = _goal.open_store(
                 project,
                 local_dir=local_goal_dir_resolved,
-                config_path=_arg_opt(args, "config"),
+                config_path=goal_config_path,
             )
             goal_ctx = _goal.prepare_brief_goal(goal_store, proj_name, node_id=node_id)
         except _goal.GoalError as e:
@@ -1689,6 +1697,8 @@ def _pack(args: argparse.Namespace) -> dict:
         project = proj_name
         packed_goal_rev = goal_ctx["goal"]["goal_rev"]
         goal_header_md = _render_goal_header_md(goal_ctx["goal"], goal_ctx["node"])
+        if isinstance(goal_store, _goal.VikingStore):
+            goal_base_url = goal_store.client.base_url
 
     # 解析可选 T3 mesh（仅当 --to 与 mesh_file 同时提供）
     mesh_info = _resolve_mesh_target(eff.mesh_file, _arg_opt(args, "to_key"))
@@ -1798,6 +1808,8 @@ def _pack(args: argparse.Namespace) -> dict:
             "node_id": node_id,
             "packed_goal_rev": packed_goal_rev,
             "local_goal_dir": local_goal_dir_resolved,
+            "goal_config_path": goal_config_path,
+            "goal_base_url": goal_base_url,
             "summary": summary,
             "host": eff.host,
             "storage_mode": eff.storage_mode,
@@ -2385,6 +2397,9 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     now_iso = _now_in_timezone(eff.timezone).isoformat(timespec="seconds")
     result_json_path = brief_dir / RESULT_JSON_FILENAME
     done_marker_path = brief_dir / DONE_FILENAME
+    clean_facts = [
+        str(f).strip() for f in (getattr(args, "facts", None) or []) if str(f).strip()
+    ]
 
     rel_task_dir = (
         branch_mr_hit[2]
@@ -2402,6 +2417,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "status": "VERIFY_FAILED",
             "requested_status": args.status,
             "summary": args.summary,
+            "facts": clean_facts,
             "host": eff.host,
             "repo_path": str(eff.repo_path) if eff.repo_path else None,
             "paths": stored_result_paths,
@@ -2422,6 +2438,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "slug": slug,
             "status": args.status,
             "summary": args.summary,
+            "facts": clean_facts,
             "host": eff.host,
             "repo_path": str(eff.repo_path) if eff.repo_path else None,
             "paths": stored_result_paths,
@@ -2450,6 +2467,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "brief_id": brief_id,
             "pointer": _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_entry_path, fail_sync.get("sync_commit")),
             "status": "VERIFY_FAILED",
+            "facts": clean_facts,
             "verify_rc": verify_rc,
             "verify_log": verify_log_path,
             "result_json_path": str(result_json_path),
@@ -2583,6 +2601,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         "slug": slug,
         "status": args.status,
         "summary": args.summary,
+        "facts": clean_facts,
         "paths": stored_result_paths,
         "verify_rc": verify_rc,
         "verify_log": verify_log_path,
@@ -2597,13 +2616,16 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     }
     meta_project = meta.get("project")
     if meta_project:
-        raw_facts = [str(f).strip() for f in (getattr(args, "facts", None) or []) if str(f).strip()]
         local_goal_dir = _arg_opt(args, "local_goal_dir") or meta.get("local_goal_dir")
+        explicit_goal_config = _arg_opt(args, "config")
+        resolved_goal_config = explicit_goal_config or meta.get("goal_config_path")
+        resolved_goal_base_url = None if explicit_goal_config else meta.get("goal_base_url")
         try:
             proj_name, goal_store = _goal.open_store(
                 str(meta_project),
                 local_dir=str(local_goal_dir) if local_goal_dir else None,
-                config_path=_arg_opt(args, "config"),
+                base_url=str(resolved_goal_base_url) if resolved_goal_base_url else None,
+                config_path=str(resolved_goal_config) if resolved_goal_config else None,
             )
             goal_sync = _goal.sync_from_brief_record(
                 goal_store,
@@ -2613,7 +2635,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                 summary=args.summary,
                 node_id=meta.get("node_id"),
                 packed_goal_rev=meta.get("packed_goal_rev"),
-                facts=raw_facts,
+                facts=clean_facts,
             )
             out.update(goal_sync)
         except Exception as exc:
