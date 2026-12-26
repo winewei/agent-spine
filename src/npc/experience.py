@@ -132,6 +132,9 @@ class Client:
     def get(self, path: str, params: dict | None = None) -> dict:
         return self._request("GET", path, params=params)
 
+    def delete(self, path: str, params: dict | None = None) -> dict:
+        return self._request("DELETE", path, params=params)
+
     def _request(
         self,
         method: str,
