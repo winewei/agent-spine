@@ -27,6 +27,7 @@ def _isolate_host_env(monkeypatch, tmp_path: Path):
         "NPC_BRIEF_REMOTE",
         "NPC_BRIEF_BRANCH",
         "NPC_BRIEF_MESH_FILE",
+        "NPC_BRIEF_TIMEZONE",
     ):
         monkeypatch.delenv(var, raising=False)
 

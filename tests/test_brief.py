@@ -3214,3 +3214,456 @@ def test_rebase_push_allows_unpushed_local_commits_when_remote_unchanged(
     assert code == 0
     assert insp_b["status"] == "DONE"
     assert "sys.exit(0)" in (repo_b / "check.py").read_text(encoding="utf-8")
+
+
+# ============================================================
+# 11. V2 Polish: path@SHA 直传 & 可配置 timezone
+# ============================================================
+
+
+def test_brief_accepts_path_sha_suffix_rebase_push(tmp_path: Path, monkeypatch, capsys) -> None:
+    """rebase-push 下 inspect/record --brief 直接支持仓内相对与绝对 path@SHA 指针。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "sha-rebase",
+            "--summary",
+            "测试 path@SHA 直传",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    sha = pack_out["sync_commit"]
+    assert sha
+    rel_dir = Path(pack_out["brief_dir"]).relative_to(repo_a.resolve()).as_posix()
+    abs_brief = pack_out["brief_path"]
+    assert f"{rel_dir}/BRIEF.md@{sha}" in pack_out["spawn_message"]
+
+    # clone_b 上先通过三种相对形态 + 绝对形态 inspect
+    candidates_b = [
+        f"{rel_dir}/BRIEF.md@{sha}",
+        f"{rel_dir}/meta.json@{sha}",
+        f"{rel_dir}@{sha}",
+        f"{repo_b.resolve() / rel_dir / 'BRIEF.md'}@{sha}",
+    ]
+    for target in candidates_b:
+        code, insp = _run_json(
+            [
+                "brief",
+                "inspect",
+                "--brief",
+                target,
+                "--repo-path",
+                str(repo_b),
+                "--sync-mode",
+                "rebase-push",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0, f"inspect failed for {target}: {insp}"
+        assert insp["brief_id"] == pack_out["brief_id"]
+        assert insp["status"] == "PENDING"
+
+    # 每种形态均应支持 record（含绝对路径来自 clone_a）
+    for idx, target in enumerate(
+        [
+            f"{rel_dir}/BRIEF.md@{sha}",
+            f"{rel_dir}/meta.json@{sha}",
+            f"{rel_dir}@{sha}",
+            f"{abs_brief}@{sha}",
+        ]
+    ):
+        code, rec = _run_json(
+            [
+                "brief",
+                "record",
+                "--brief",
+                target,
+                "--status",
+                "DONE",
+                "--summary",
+                f"ok-{idx}",
+                "--repo-path",
+                str(repo_a),
+                "--host",
+                "host-a",
+                "--sync-mode",
+                "rebase-push",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0, f"record failed for {target}: {rec}"
+        assert rec["status"] == "DONE"
+        assert rec["brief_id"] == pack_out["brief_id"]
+
+    # 安全负向测试：README.md@SHA、/abs/notes.txt@SHA、../etc/passwd@SHA 必须被拒绝
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not a brief\n", encoding="utf-8")
+    for bad, allowed_codes in [
+        (f"README.md@{sha}", {2, 3}),
+        (f"{notes}@{sha}", {2}),
+        (f"../etc/passwd@{sha}", {2}),
+    ]:
+        code, err = _run_json(
+            [
+                "brief",
+                "inspect",
+                "--brief",
+                bad,
+                "--repo-path",
+                str(repo_a),
+                "--sync-mode",
+                "rebase-push",
+            ],
+            capsys=capsys,
+        )
+        assert code in allowed_codes, f"expected rejection for {bad}, got {code}: {err}"
+        assert err["ok"] is False
+
+
+def test_brief_accepts_path_sha_suffix_branch_mr_and_local(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """branch-mr 与本地模式同样支持 path@SHA 直传，并拒绝非法文件。"""
+    _, clones = _init_bare_and_clones(tmp_path, ("clone_a", "clone_b"))
+    repo_a = clones["clone_a"]
+    repo_b = clones["clone_b"]
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # branch-mr
+    code, pack_mr = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "sha-bmr",
+            "--summary",
+            "branch-mr path@SHA",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    sha = pack_mr["sync_commit"]
+    rel_dir = Path(pack_mr["brief_dir"]).relative_to(repo_a.resolve()).as_posix()
+    rel_brief_sha = f"{rel_dir}/BRIEF.md@{sha}"
+    abs_brief_sha = f"{repo_b.resolve() / rel_dir / 'BRIEF.md'}@{sha}"
+
+    code, insp = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            rel_brief_sha,
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp["brief_id"] == pack_mr["brief_id"]
+
+    code, rec = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            rel_brief_sha,
+            "--status",
+            "DONE",
+            "--summary",
+            "bmr-sha-ok",
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec["status"] == "DONE"
+
+    code, insp2 = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            abs_brief_sha,
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp2["status"] == "DONE"
+
+    # branch-mr 负向安全测试
+    code, err = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            f"README.md@{sha}",
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "branch-mr",
+        ],
+        capsys=capsys,
+    )
+    assert code in (2, 3)
+    assert err["ok"] is False
+
+    # local 模式：/abs/.../BRIEF.md@<sha> 与相对 local_briefs_root 的 <tid>/BRIEF.md@<sha>
+    local_log = tmp_path / "local-log"
+    code, pack_loc = _run_json(
+        [
+            "--task-log-dir",
+            str(local_log),
+            "brief",
+            "pack",
+            "--slug",
+            "sha-local",
+            "--summary",
+            "local path@SHA",
+            "--body",
+            "# local body\n",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    local_brief_sha = f"{pack_loc['brief_path']}@deadbeef"
+    local_rel_sha = f"{pack_loc['brief_id']}/BRIEF.md@deadbeef"
+    for target in (local_brief_sha, local_rel_sha):
+        code, insp_loc = _run_json(
+            [
+                "--task-log-dir",
+                str(local_log),
+                "brief",
+                "inspect",
+                "--brief",
+                target,
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+        assert insp_loc["brief_id"] == pack_loc["brief_id"]
+
+    code, rec_loc = _run_json(
+        [
+            "--task-log-dir",
+            str(local_log),
+            "brief",
+            "record",
+            "--brief",
+            local_brief_sha,
+            "--status",
+            "DONE",
+            "--summary",
+            "local-done",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_loc["status"] == "DONE"
+
+    # local 模式负向：相对路径越界
+    code, err_trav = _run_json(
+        [
+            "--task-log-dir",
+            str(local_log),
+            "brief",
+            "inspect",
+            "--brief",
+            "../escape/BRIEF.md@deadbeef",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err_trav["error"] == "invalid_brief_id"
+
+
+def test_brief_timezone_buckets_offsets_and_priority(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """跨零点时刻验证 UTC / Asia/Shanghai / America/Los_Angeles 分桶与偏移，以及覆盖优先级。"""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    fixed_utc = datetime(2026, 12, 25, 17, 0, 0, tzinfo=timezone.utc)
+
+    def _fake_now(tz_name: str) -> datetime:
+        if tz_name == "local":
+            return fixed_utc.astimezone()
+        return fixed_utc.astimezone(ZoneInfo(tz_name))
+
+    monkeypatch.setattr(_brief, "_now_in_timezone", _fake_now)
+
+    repo = tmp_path / "tasks"
+    repo.mkdir()
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    cases = [
+        ("UTC", "2026-12/2026-12-25", "+00:00", "20261225-"),
+        ("Asia/Shanghai", "2026-12/2026-12-26", "+08:00", "20261226-"),
+        ("America/Los_Angeles", "2026-12/2026-12-25", "-08:00", "20261225-"),
+    ]
+    for tz_name, expected_bucket, expected_offset, expected_prefix in cases:
+        code, pack_out = _run_json(
+            [
+                "brief",
+                "pack",
+                "--slug",
+                f"tz-{tz_name.lower().replace('/', '-')}",
+                "--summary",
+                f"tz={tz_name}",
+                "--repo-path",
+                str(repo),
+                "--host",
+                "node-tz",
+                "--timezone",
+                tz_name,
+            ],
+            capsys=capsys,
+        )
+        assert code == 0, pack_out
+        assert pack_out["timezone"] == tz_name
+        assert expected_bucket in pack_out["brief_dir"]
+        assert pack_out["brief_id"].startswith(expected_prefix)
+        assert pack_out["trace"].startswith(expected_prefix)
+        meta = json.loads(Path(pack_out["meta_json_path"]).read_text(encoding="utf-8"))
+        assert meta["timezone"] == tz_name
+        assert meta["created_at"].endswith(expected_offset)
+
+        code, rec_out = _run_json(
+            [
+                "brief",
+                "record",
+                "--brief",
+                pack_out["brief_id"],
+                "--status",
+                "DONE",
+                "--summary",
+                "tz-done",
+                "--repo-path",
+                str(repo),
+                "--host",
+                "node-tz",
+                "--timezone",
+                tz_name,
+            ],
+            capsys=capsys,
+        )
+        assert code == 0, rec_out
+        res = json.loads(Path(rec_out["result_json_path"]).read_text(encoding="utf-8"))
+        assert res["recorded_at"].endswith(expected_offset)
+        done_txt = Path(rec_out["done_marker_path"]).read_text(encoding="utf-8")
+        assert expected_offset in done_txt
+
+    # 优先级测试：CLI --timezone > NPC_BRIEF_TIMEZONE > [brief].timezone > "local"
+    cfg_home = tmp_path / "npc-home"
+    cfg_dir = cfg_home / ".config" / "npc"
+    cfg_dir.mkdir(parents=True)
+    monkeypatch.setenv("NPC_CONFIG_HOME", str(cfg_home))
+
+    # 无配置 -> local
+    code, out_def = _run_json(
+        ["brief", "pack", "--slug", "tz-def", "--summary", "default local", "--repo-path", str(repo)],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_def["timezone"] == "local"
+
+    # config.toml
+    (cfg_dir / "config.toml").write_text('[brief]\ntimezone = "UTC"\n', encoding="utf-8")
+    code, out_cfg = _run_json(
+        ["brief", "pack", "--slug", "tz-cfg", "--summary", "from cfg", "--repo-path", str(repo)],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_cfg["timezone"] == "UTC"
+
+    # env 覆盖 config.toml
+    monkeypatch.setenv("NPC_BRIEF_TIMEZONE", "Asia/Shanghai")
+    code, out_env = _run_json(
+        ["brief", "pack", "--slug", "tz-env", "--summary", "from env", "--repo-path", str(repo)],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_env["timezone"] == "Asia/Shanghai"
+
+    # CLI 覆盖 env 与 config.toml
+    code, out_cli = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "tz-cli",
+            "--summary",
+            "from cli",
+            "--repo-path",
+            str(repo),
+            "--timezone",
+            "America/Los_Angeles",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_cli["timezone"] == "America/Los_Angeles"
+
+    # 非法 CLI / env timezone -> exit 2 invalid_config
+    code, err_cli = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "tz-bad-cli",
+            "--summary",
+            "bad cli tz",
+            "--timezone",
+            "Mars/Olympus",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err_cli["error"] == "invalid_config"
+
+    monkeypatch.setenv("NPC_BRIEF_TIMEZONE", "../UTC")
+    code, err_env = _run_json(
+        ["brief", "pack", "--slug", "tz-bad-env", "--summary", "bad env tz"],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err_env["error"] == "invalid_config"
