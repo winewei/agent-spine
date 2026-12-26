@@ -2458,6 +2458,7 @@ exit code:
     p_brief_sync.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
     p_brief_sync.add_argument("--all-hosts", action="store_true", default=False, help="纳入全部主机桶的合法 brief 任务目录")
     p_brief_sync.add_argument("--dry-run", action="store_true", default=False, help="仅预览待同步任务目录，不执行任何 Git 写操作或网络请求")
+    p_brief_sync.add_argument("--verify-timeout", type=int, default=300, help="延迟 DONE 任务复验超时秒数（默认 300）")
     p_brief_sync.add_argument("--config", default=None, help="显式 TOML 配置路径")
     p_brief_sync.set_defaults(
         handler=_make_handler("brief", "cli_sync"), _cmd_path="brief sync"

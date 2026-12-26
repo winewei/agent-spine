@@ -4354,7 +4354,7 @@ def test_brief_sync_batch_chinese_verify_failed_isolation_and_retry(tmp_path: Pa
     assert sync_all["synced"] is True
     assert sync_all["synced_briefs"] == [p_other["brief_id"]]
 
-    # Simulate offline outage: commit succeeds locally, fetch fails -> next sync (pending_count=0) pushes!
+    # Simulate push failure after pull+commit succeeded -> next sync (pending_count=0) pushes!
     code, p_offline = _run_json(
         [
             "brief",
@@ -4362,7 +4362,7 @@ def test_brief_sync_batch_chinese_verify_failed_isolation_and_retry(tmp_path: Pa
             "--slug",
             "offline-recovery",
             "--summary",
-            "断网先 commit 后补推",
+            "commit 后 push 失败再补推",
             "--repo-path",
             str(repo_a),
             "--host",
@@ -4373,8 +4373,14 @@ def test_brief_sync_batch_chinese_verify_failed_isolation_and_retry(tmp_path: Pa
         capsys=capsys,
     )
     assert code == 0
-    orig_url = _git(repo_a, "remote", "get-url", "origin").stdout.strip()
-    _git(repo_a, "remote", "set-url", "origin", str(tmp_path / "unreachable.git"))
+    real_run = subprocess.run
+
+    def _fail_push(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "push" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "simulated push failure")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fail_push)
     code, offline_err = _run_json(
         [
             "brief",
@@ -4389,8 +4395,8 @@ def test_brief_sync_batch_chinese_verify_failed_isolation_and_retry(tmp_path: Pa
     assert code == 1
     assert offline_err["error"] == "git_sync_failed"
 
-    # Restore remote URL; now pending_count==0 but ahead==1 -> sync auto-pushes!
-    _git(repo_a, "remote", "set-url", "origin", orig_url)
+    # Restore push; now pending_count==0 but ahead==1 -> sync auto-pushes!
+    monkeypatch.setattr(subprocess, "run", real_run)
     code, recovered = _run_json(
         [
             "brief",
@@ -4495,8 +4501,15 @@ def test_brief_sync_empty_unborn_repo_and_empty_remote_retry(tmp_path: Path, mon
     assert code == 0
     assert p1["synced"] is False
 
-    # Simulate remote outage during first sync: creates initial commit locally, then fetch fails
-    _git(repo, "remote", "set-url", "origin", str(tmp_path / "missing-remote.git"))
+    # Simulate push failure during first sync: creates initial commit locally, then push fails
+    real_run = subprocess.run
+
+    def _fail_push(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "push" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "simulated push failure")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _fail_push)
     code, err = _run_json(
         ["brief", "sync", "--repo-path", str(repo), "--host", "host-u"],
         capsys=capsys,
@@ -4506,8 +4519,8 @@ def test_brief_sync_empty_unborn_repo_and_empty_remote_retry(tmp_path: Path, mon
     local_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     assert local_head
 
-    # Restore empty remote (still NO main branch!); second sync with pending_count=0 MUST push & create remote main
-    _git(repo, "remote", "set-url", "origin", str(bare))
+    # Restore push (remote still has NO main branch!); second sync with pending_count=0 MUST push & create remote main
+    monkeypatch.setattr(subprocess, "run", real_run)
     code, recovered = _run_json(
         ["brief", "sync", "--repo-path", str(repo), "--host", "host-u"],
         capsys=capsys,
@@ -4787,3 +4800,299 @@ def test_auto_inspect_missing_local_sha_pulls_updated_done(tmp_path: Path, monke
     assert insp_new["status"] == "DONE"
     assert insp_new["done"] is True
     assert insp_new["summary"] == "updated remote summary"
+
+
+def test_brief_sync_repo_path_is_worktree_subdir(tmp_path: Path, monkeypatch, capsys):
+    bare, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    wt_a = clones["host-a"]
+    nested_a = wt_a / "nested" / "briefs"
+    nested_a.mkdir(parents=True)
+    _git(wt_a, "add", ".")
+    # Add a placeholder file so nested dir exists on remote too
+    (nested_a / ".keep").write_text("", encoding="utf-8")
+    _git(wt_a, "add", "nested/briefs/.keep")
+    _git(wt_a, "commit", "-m", "add nested briefs dir")
+    _git(wt_a, "push", "origin", "main")
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "subdir-sync",
+            "--summary",
+            "repo_path 指向工作树子目录",
+            "--repo-path",
+            str(nested_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert pack_out["synced"] is False
+
+    code, dry = _run_json(
+        ["brief", "sync", "--repo-path", str(nested_a), "--host", "host-a", "--dry-run"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert dry["pending_count"] == 1
+    assert dry["pending_briefs"] == [pack_out["brief_id"]]
+
+    code, synced = _run_json(
+        ["brief", "sync", "--repo-path", str(nested_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert synced["synced"] is True
+    assert synced["pending_count"] == 1
+    assert synced["synced_briefs"] == [pack_out["brief_id"]]
+    assert _git(wt_a, "rev-parse", "HEAD").stdout.strip() == _git(bare, "rev-parse", "main").stdout.strip()
+
+
+def test_brief_sync_rejects_uncommitted_ref_and_keeps_cross_clone_relative(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    report = repo_a / "report.md"
+    report.write_text("# Cross Clone Report\n", encoding="utf-8")
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "ref-check",
+            "--summary",
+            "测试延迟发布引用校验与跨 clone 相对路径",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "引用仓内未提交 report.md",
+            "--result-md",
+            str(report),
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["paths"] == ["report.md"]
+
+    # report.md is untracked -> sync must reject with unsynced_repo_path (exit 2)
+    code, err = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "unsynced_repo_path"
+
+    # Commit report.md -> sync succeeds, and remote clone inspect --full reads it!
+    _git(repo_a, "add", "report.md")
+    _git(repo_a, "commit", "-m", "commit report.md")
+
+    code, synced = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert synced["synced"] is True
+
+    monkeypatch.setenv("NPC_BRIEF_HOST", "host-b")
+    code, full_text, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            pack_out["brief_id"],
+            "--full",
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_text == "# Cross Clone Report\n"
+
+
+def test_brief_sync_reverifies_deferred_done_on_clean_head(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+
+    # Committed state is broken
+    code_file = repo_a / "code.txt"
+    code_file.write_text("broken", encoding="utf-8")
+    _git(repo_a, "add", "code.txt")
+    _git(repo_a, "commit", "-m", "broken code")
+    _git(repo_a, "push", "origin", "main")
+
+    # Uncommitted edit makes local test pass
+    code_file.write_text("fixed", encoding="utf-8")
+    monkeypatch.chdir(repo_a)
+
+    verify_cmd = "python3 -c 'import pathlib; assert pathlib.Path(\"code.txt\").read_text() == \"fixed\"'"
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "reverify-clean",
+            "--summary",
+            "测试 sync 干净修订复验延迟 DONE",
+            "--verify",
+            verify_cmd,
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # Local auto record passes using uncommitted 'fixed'
+    code, rec_local = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "借未提交改动通过",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert (Path(pack_out["brief_dir"]) / "DONE").is_file()
+
+    # sync re-verifies on clean HEAD ('broken') -> exit 1, VERIFY_FAILED pushed, DONE removed
+    code, sync_fail = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert sync_fail["ok"] is False
+    assert sync_fail["error"] == "verify_failed"
+    assert sync_fail["failed_briefs"] == [pack_out["brief_id"]]
+    assert sync_fail["synced"] is True
+    assert not (Path(pack_out["brief_dir"]) / "DONE").exists()
+    local_res = json.loads((Path(pack_out["brief_dir"]) / "RESULT.json").read_text(encoding="utf-8"))
+    assert local_res["status"] == "VERIFY_FAILED"
+
+    monkeypatch.setenv("NPC_BRIEF_HOST", "host-b")
+    code, remote_fail = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            pack_out["brief_id"],
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert remote_fail["status"] == "VERIFY_FAILED"
+    assert remote_fail["done"] is False
+
+    # Now actually commit code.txt='fixed', re-record DONE, sync -> exit 0 and DONE pushed!
+    _git(repo_a, "add", "code.txt")
+    _git(repo_a, "commit", "-m", "fix code.txt")
+
+    code, rec_ok = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "已提交修复后重录 DONE",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, sync_ok = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert sync_ok["ok"] is True
+    assert sync_ok["synced"] is True
+
+    code, remote_ok = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            pack_out["brief_id"],
+            "--repo-path",
+            str(repo_b),
+            "--sync-mode",
+            "rebase-push",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert remote_ok["status"] == "DONE"
+    assert remote_ok["done"] is True
