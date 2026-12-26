@@ -2401,3 +2401,73 @@ monitor: 3 open, 2 pending | *#12 CHECK_IN impl-003 -> agent:a1b2; #9 DONE_SIGNA
 逐项为 `#<action id> <kind> <task id>`：`*` 前缀表示本次新增；`-> HANDLE` 仅出现在 `CHECK_IN` / `CONTROL_REQUIRED` 且询问尚未发送时，表示下一步向该句柄发询问；已发送则为 `asked`；`idle Nm` 对应 `no_progress=true`；`probe-error` 对应非空 `observation_error`。无动作时为 `monitor: N open, 0 pending`，停止后为 `monitor stopped`。
 
 监控只维护自己的检查点，不直接发宿主消息、停止进程或修改 Git/业务 state。恢复时先 `tick` 补算离线期间到期的终态与截止时间，保留未完成 action 与计时；缺少转录不等于任务完成。`npc watch` 仍提供只读活动快照，供核对漏登任务；只有真实通知能力或主 session 的有界等待才能驱动干预，单独运行 follow 不等于自治控制。
+
+## 无状态文件指针协议：`npc brief`（`pack` / `record` / `inspect`）
+
+脱离 `openspec` / `STATE_JSON` / 守护进程的轻量任务打包与结单回执协议。默认（未配置 `[brief]`）为纯本地零依赖模式：读写 `<task_log_dir>/briefs/<task_id>/`，零 git 调用。
+
+### `[brief]` 配置（可选）
+
+可在 `<repo>/.npc/config.toml`、`~/.config/npc/config.toml`（受 `NPC_CONFIG_HOME` 控制）或 `~/task_log/config.toml` 中配置：
+
+```toml
+[brief]
+repo_path = "/path/to/tasks-repo"                     # 可选；省略则落本地 task_log/<proj_key>/briefs
+host = "node-a"                                       # 可选；省略则取短 hostname
+layout = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"    # 可选；占位符 host/yyyy/mm/yyyy_mm/yyyy_mm_dd/proj_key/task_id，须含 {task_id}
+sync_mode = "none"                                    # none（默认）| rebase-push | branch-mr
+remote = "origin"
+branch = "main"
+mesh_file = "/path/to/mesh.json"                      # 可选；仅当同时传 --to 时启用跨主机判定
+```
+
+运行时覆盖优先级：`CLI 参数 > NPC_BRIEF_* 环境变量 > config.toml > 开源默认`。
+
+环境变量：`NPC_BRIEF_REPO`、`NPC_BRIEF_HOST`、`NPC_BRIEF_LAYOUT`、`NPC_BRIEF_SYNC_MODE`、`NPC_BRIEF_REMOTE`、`NPC_BRIEF_BRANCH`、`NPC_BRIEF_MESH_FILE`。
+
+### 同步策略（`sync_mode`）
+
+- `none`（默认）：纯本地文件系统，零 git 命令。若启用可选 `mesh_file` 且判定为跨主机，要求至少一个 `--path` 指向已 commit & push 的共享 Git 仓文件，并在信封中附 `sync:` 拉取提示。
+- `rebase-push`：读/写前强制 `git fetch` + `git pull --rebase --autostash`，写后仅对当前任务目录执行 `git add` + `git commit --only` + 二次 rebase + `push`（遇竞争自动重试一次）。
+- `branch-mr`：切独立分支 `task/<host>/<task_id>` 提交并推送到远端，自动从 remote URL 推导 GitHub PR 或 GitLab MR 创建链接（本地 bare 路径返回 `null`），`finally` 自动切回原分支。
+
+### `npc brief pack`
+
+```bash
+npc brief pack \
+  --slug <id> --summary "<约100字摘要>" [--goal "<别名>"] \
+  [--path <file|path@SHA> ...] \
+  [--body-file <path> | --stdin | --body "<text>"] \
+  [--verify "<cmd>"] [--role implement|review|triage] \
+  [--from <k>] [--to <k>] [--hop 1..3] [--reply-chain "k1,k2"] [--trace <id>] \
+  [--repo-path P] [--host H] [--layout L] [--sync-mode M] [--remote R] [--branch B] [--mesh-file F] [--config C]
+```
+
+- 已有文件通过 `--path`（别名 `--ref` / `--shared-ref`）免拷贝直传；仅在传 `--body*` 或配置 `repo_path` 时写出 `BRIEF.md`。
+- 不设硬字节封顶报错：摘要超过 250 字仅附 `"warning": "summary_long_prefer_file"`，`spawn_bytes` 仅供观测。
+- 经验隔离：`--role review` 物理跳过经验召回（`experience_skipped="review-role-isolated"`）；`--role implement` 在 `[experience].enabled = true` 时旁路软召回。
+
+### `npc brief record`
+
+```bash
+npc brief record \
+  --brief <task_id|BRIEF.md|meta.json|dir> \
+  --status DONE|NEED_HUMAN|BLOCKED|FAILED \
+  --summary "<约100字结论>" \
+  [--path <file> ...] [--result-md <file>] [--files <csv>] [--commit <sha>] [--mr <url>] \
+  [--run-verify | --skip-verify-reason "<reason>"] [--verify-timeout 300] \
+  [--repo-path P] [--host H] [--sync-mode M] [--remote R] [--branch B] [--config C]
+```
+
+- `rebase-push` 模式下先 `fetch + pull --rebase --autostash` 再读 `meta.json`。
+- `meta.json` 含 `verify_cmd` 且 `status=DONE`（未给 `--skip-verify-reason`）或显式 `--run-verify` 时真实执行校验命令，失败时拒绝写 `DONE`、保存 `status="VERIFY_FAILED"` 到 `RESULT.json` 并 exit `1`。
+- 自动执行 `reply_chain` 的 `pop_last`，输出 `callback_target`、`remaining_reply_chain` 与 `[CALLBACK]` 消息文本。
+
+### `npc brief inspect`
+
+```bash
+npc brief inspect --brief <task_id|path> [--full] [--repo-path P] [--sync-mode M] [--remote R] [--branch B] [--config C]
+```
+
+- 默认输出单行 JSON 摘要（未结单时 `status="PENDING"`），跨主机按本机桶优先再扫描全部其他主机桶解析裸 `task_id`。
+- `--full` 输出 `RESULT.md` 原文（缺失 exit `3`）。

@@ -455,3 +455,99 @@ def test_integrate_config_rejects_invalid(tmp_path: Path, body: str):
     (cfg_dir / "config.toml").write_text(body)
     with pytest.raises(_config.ConfigError):
         _config.load_config(tmp_path, home=tmp_path / "home")
+
+
+# ============================================================
+# [brief] 配置与 NPC_CONFIG_HOME 隔离
+# ============================================================
+
+
+def test_default_config_home_honors_env(tmp_path: Path, monkeypatch):
+    cfg_home = tmp_path / "custom-home"
+    _write(
+        cfg_home / ".config" / "npc" / "config.toml",
+        '[brief]\nrepo_path = "/tmp/example-repo"\nsync_mode = "rebase-push"\nhost = "node-x"\n',
+    )
+    monkeypatch.setenv("NPC_CONFIG_HOME", str(cfg_home))
+    assert _config.default_config_home() == cfg_home
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = _config.load_config(repo)
+    assert cfg.brief.repo_path == "/tmp/example-repo"
+    assert cfg.brief.sync_mode == "rebase-push"
+    assert cfg.brief.host == "node-x"
+
+    # 显式 home 参数优先于 NPC_CONFIG_HOME
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    cfg_explicit = _config.load_config(repo, home=other_home)
+    assert cfg_explicit.brief.sync_mode == "none"
+    assert cfg_explicit.brief.repo_path is None
+
+
+def test_brief_defaults_are_local_none(tmp_path: Path):
+    cfg = _config.load_config(tmp_path, home=tmp_path / "home")
+    assert cfg.brief.repo_path is None
+    assert cfg.brief.host is None
+    assert cfg.brief.layout is None
+    assert cfg.brief.sync_mode == "none"
+    assert cfg.brief.remote == "origin"
+    assert cfg.brief.branch == "main"
+    assert cfg.brief.mesh_file is None
+
+
+def test_brief_custom_table_parsed(tmp_path: Path):
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    _write(
+        repo / ".npc" / "config.toml",
+        """
+[brief]
+repo_path = "/srv/tasks"
+host = "worker-1"
+layout = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"
+sync_mode = "branch-mr"
+remote = "upstream"
+branch = "develop"
+mesh_file = "/srv/mesh.json"
+""",
+    )
+    cfg = _config.load_config(repo, home=home)
+    assert cfg.brief == _config.BriefConfig(
+        repo_path="/srv/tasks",
+        host="worker-1",
+        layout="{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}",
+        sync_mode="branch-mr",
+        remote="upstream",
+        branch="develop",
+        mesh_file="/srv/mesh.json",
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ('brief = "on"\n', r"\[brief\] 节必须是 table"),
+        ('[brief]\nunknown_key = "x"\n', "未知字段"),
+        ('[brief]\nsync_mode = "rsync"\n', "sync_mode"),
+        ('[brief]\nsync_mode = ""\n', "不能为空"),
+        ('[brief]\nrepo_path = 123\n', "必须是字符串"),
+        ('[brief]\nremote = "-origin"\n', "remote"),
+        ('[brief]\nbranch = "-main"\n', "branch"),
+        ('[brief]\nlayout = "{host}/{task_id}/../escape"\n', "路径穿越"),
+        ('[brief]\nlayout = "/abs/{task_id}"\n', "相对路径"),
+        ('[brief]\nlayout = "{host}/{unknown}/{task_id}"\n', "不支持的占位符"),
+        ('[brief]\nlayout = "{host}/{yyyy_mm}"\n', "task_id"),
+        ('[brief]\nlayout = "{task_id"\n', "模板语法错误"),
+    ],
+)
+def test_brief_config_rejects_invalid(tmp_path: Path, body: str, match: str):
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    _write(repo / ".npc" / "config.toml", body)
+    with pytest.raises(_config.ConfigError, match=match):
+        _config.load_config(repo, home=home)
