@@ -4433,3 +4433,171 @@ def test_brief_sync_error_guards(tmp_path: Path, monkeypatch, capsys):
     code, err = _run_json(["brief", "sync", "--repo-path", str(repo), "--branch", "main"], capsys=capsys)
     assert code == 1
     assert err["error"] == "git_sync_failed"
+
+
+def test_brief_sync_empty_unborn_repo_and_empty_remote_retry(tmp_path: Path, monkeypatch, capsys):
+    # Empty bare remote (no main branch yet)
+    bare = tmp_path / "empty-remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True, text=True)
+
+    # Empty local repo with unborn HEAD on main
+    repo = tmp_path / "unborn-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "unborn@test.local")
+    _git(repo, "config", "user.name", "Unborn")
+    _git(repo, "remote", "add", "origin", str(bare))
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # 1. --dry-run on empty unborn repo succeeds with pending_count=0
+    code, dry = _run_json(
+        ["brief", "sync", "--repo-path", str(repo), "--host", "host-u", "--dry-run"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert dry["dry_run"] is True
+    assert dry["pending_count"] == 0
+    assert dry["synced"] is False
+
+    # 2. empty sync on unborn repo succeeds cleanly with sync_commit=None
+    code, empty_sync = _run_json(
+        ["brief", "sync", "--repo-path", str(repo), "--host", "host-u"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert empty_sync["synced"] is False
+    assert empty_sync["pending_count"] == 0
+    assert empty_sync["sync_commit"] is None
+    assert empty_sync["pulled"] is False
+
+    # 3. detached HEAD after commit is still rejected as branch mismatch
+    # (first pack a brief in auto mode on unborn main, commit via unreachable remote -> local commit created)
+    code, p1 = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "first-unborn",
+            "--summary",
+            "空仓首个提交",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-u",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert p1["synced"] is False
+
+    # Simulate remote outage during first sync: creates initial commit locally, then fetch fails
+    _git(repo, "remote", "set-url", "origin", str(tmp_path / "missing-remote.git"))
+    code, err = _run_json(
+        ["brief", "sync", "--repo-path", str(repo), "--host", "host-u"],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err["error"] == "git_sync_failed"
+    local_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert local_head
+
+    # Restore empty remote (still NO main branch!); second sync with pending_count=0 MUST push & create remote main
+    _git(repo, "remote", "set-url", "origin", str(bare))
+    code, recovered = _run_json(
+        ["brief", "sync", "--repo-path", str(repo), "--host", "host-u"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert recovered["pending_count"] == 0
+    assert recovered["pulled"] is False
+    assert recovered["synced"] is True
+    assert recovered["sync_commit"]
+    assert _git(bare, "rev-parse", "main").stdout.strip() == local_head
+
+
+def test_record_outside_cwd_relative_result_md_sha_anchors_to_repo(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo = clones["host-a"]
+
+    # Commit historical RESULT.md at repo root
+    repo_result = repo / "RESULT.md"
+    repo_result.write_text("# Historical Repo Result v1\n", encoding="utf-8")
+    _git(repo, "add", "RESULT.md")
+    _git(repo, "commit", "-m", "add RESULT.md v1")
+    v1_sha = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    _git(repo, "push", "origin", "main")
+
+    # Mutate working tree version so only @v1_sha has v1 text
+    repo_result.write_text("# Repo Result v2 (dirty)\n", encoding="utf-8")
+
+    # Run from an outside cwd that also has a same-named RESULT.md trap file
+    outside = tmp_path / "outside-cwd"
+    outside.mkdir()
+    (outside / "RESULT.md").write_text("# WRONG OUTSIDE CWD FILE\n", encoding="utf-8")
+    monkeypatch.chdir(outside)
+
+    code, pack_out = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "outside-rel-sha",
+            "--summary",
+            "仓外 cwd 传 RESULT.md@SHA",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, rec_out = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_out["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "引用仓内历史 RESULT.md@SHA",
+            "--result-md",
+            f"RESULT.md@{v1_sha}",
+            "--repo-path",
+            str(repo),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_out["paths"] == [f"RESULT.md@{v1_sha}"]
+
+    monkeypatch.setenv("NPC_BRIEF_HOST", "host-a")
+    code, full_text, _ = _run_cli(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            rec_out["pointer"],
+            "--full",
+            "--repo-path",
+            str(repo),
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert full_text == "# Historical Repo Result v1\n"

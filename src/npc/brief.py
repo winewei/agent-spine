@@ -385,14 +385,20 @@ def _sync_hint(repo: Path, remote: str, branch: str) -> str:
 
 def _ensure_on_target_branch(repo: Path, target_branch: str) -> None:
     """校验当前检出分支严格等于 ``target_branch``，防止旁支误 rebase/推主干。"""
-    proc = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    if proc.returncode != 0:
-        raise BriefError(
-            "git_sync_failed",
-            f"无法读取当前检出分支：{_git_err_detail(proc)}",
-            exit_code=1,
-        )
-    cur = proc.stdout.strip()
+    proc = _run_git(repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if proc.returncode == 0:
+        cur = proc.stdout.strip()
+    else:
+        head_proc = _run_git(repo, "rev-parse", "--verify", "--quiet", "HEAD")
+        if head_proc.returncode == 0:
+            cur = "HEAD"
+        else:
+            detail_proc = head_proc if (head_proc.stderr or head_proc.stdout) else proc
+            raise BriefError(
+                "git_sync_failed",
+                f"无法读取当前检出分支：{_git_err_detail(detail_proc)}",
+                exit_code=1,
+            )
     if cur != target_branch:
         raise BriefError(
             "git_sync_failed",
@@ -1815,11 +1821,7 @@ def _normalize_synced_repo_path_entries(
         if sync_active is None
         else sync_active
     )
-    repo_root = (
-        eff.repo_path.resolve()
-        if is_active and eff.repo_path is not None
-        else None
-    )
+    repo_root = eff.repo_path.resolve() if eff.repo_path is not None else None
     flat_out: list[str] = []
     entries_out: list[dict[str, str | None]] = []
     seen_keys: set[tuple[str, str | None]] = set()
@@ -1828,9 +1830,21 @@ def _normalize_synced_repo_path_entries(
         p = Path(p_str).expanduser()
         p_res = p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
         if repo_root is not None and p_res.is_relative_to(repo_root) and p_res != repo_root:
-            norm_p = p_res.relative_to(repo_root).as_posix()
+            if is_active:
+                norm_p = p_res.relative_to(repo_root).as_posix()
         elif explicit_sha is not None and not p.is_absolute():
-            if p_res.exists() or p_res.parent.is_dir():
+            rel_norm = _normalize_rel_posix(p_str)
+            if repo_root is not None and rel_norm is not None:
+                in_sha = (
+                    _run_git(repo_root, "cat-file", "-e", f"{explicit_sha}:{rel_norm}").returncode
+                    == 0
+                )
+                in_repo_wt = (repo_root / rel_norm).exists() and not p_res.exists()
+                if in_sha or in_repo_wt:
+                    norm_p = rel_norm
+                elif p_res.exists() or p_res.parent.is_dir():
+                    norm_p = str(p_res)
+            elif p_res.exists() or p_res.parent.is_dir():
                 norm_p = str(p_res)
         key = (norm_p, explicit_sha)
         if key in seen_keys:
@@ -2823,7 +2837,7 @@ def _sync(args: argparse.Namespace) -> dict:
                     exit_code=1,
                 )
 
-        has_head = _run_git(repo, "rev-parse", "--verify", "HEAD").returncode == 0
+        has_head = _run_git(repo, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
         need_push = False
         if has_remote_branch and has_head:
             cnt_proc = _run_git(
@@ -2840,7 +2854,7 @@ def _sync(args: argparse.Namespace) -> dict:
                 )
             ahead = int((cnt_proc.stdout or "0").strip() or "0")
             need_push = ahead > 0
-        elif not has_remote_branch and has_head and created_commit:
+        elif not has_remote_branch and has_head:
             need_push = True
 
         if not need_push:
