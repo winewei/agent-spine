@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import os
@@ -12,14 +13,14 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
-from . import _io, config as _config, experience, paths as _paths
+from . import _io, config as _config, experience, locks as _locks, paths as _paths
 from .state import _atomic_write_text
 
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 GOAL_FILE, GOAL_MD_FILE, DAG_FILE = "goal.json", "goal.md", "dag.json"
-STEERING_FILE, MEMORY_FILE = "steering.jsonl", "live-memory.md"
+STEERING_FILE, MEMORY_FILE, LOCK_FILE = "steering.jsonl", "live-memory.md", "_goal_lock.json"
 NODE_KINDS = ("explore", "execute", "verify")
 NODE_STATUSES = ("pending", "active", "done", "invalidated", "blocked")
 LOCAL_DIR_ENV = "NPC_GOAL_LOCAL_DIR"
@@ -62,6 +63,20 @@ class LocalStore:
         except OSError as e:
             raise GoalError("io_error", f"追加 {filename} 失败：{e}") from e
 
+    def delete_file(self, filename: str) -> None:
+        try:
+            (self.dir / filename).unlink(missing_ok=True)
+        except OSError as e:
+            raise GoalError("io_error", f"删除 {filename} 失败：{e}") from e
+
+    @contextlib.contextmanager
+    def lock(self, owner: str, wait_sec: float = 10.0) -> Iterator[None]:
+        try:
+            with _locks.held(self.dir / LOCK_FILE, owner=owner, wait_sec=wait_sec):
+                yield
+        except _locks.LockBusy as e:
+            raise GoalError("lock_busy", str(e), 1) from e
+
 
 class VikingStore:
     """远程 OpenViking HTTP 存储（仅复用 experience.Client）。"""
@@ -92,6 +107,48 @@ class VikingStore:
 
     def append_text(self, filename: str, content: str) -> None:
         self._write(filename, content, "append")
+
+    def delete_file(self, filename: str) -> None:
+        try:
+            self.client.delete("/api/v1/fs", params={"uri": f"{self.prefix}/{filename}", "recursive": "false", "wait": "false"})
+        except experience.ExperienceError as e:
+            if e.code != "http_404":
+                raise GoalError(e.code, e.message) from e
+
+    @contextlib.contextmanager
+    def lock(self, owner: str, wait_sec: float = 10.0, ttl_sec: float = 30.0) -> Iterator[None]:
+        token = secrets.token_hex(8)
+        deadline = time.monotonic() + max(0.0, wait_sec)
+        while True:
+            body = {
+                "uri": f"{self.prefix}/{LOCK_FILE}",
+                "content": json.dumps({"token": token, "owner": owner, "expires_at": time.time() + ttl_sec}) + "\n",
+                "mode": "create",
+                "wait": False,
+            }
+            try:
+                self.client.post("/api/v1/content/write", body)
+                break
+            except experience.ExperienceError as e:
+                if e.code != "http_409":
+                    raise GoalError(e.code, e.message) from e
+            cur = None
+            with contextlib.suppress(GoalError):
+                cur = _load_json(self, LOCK_FILE)
+            exp = cur.get("expires_at") if cur else None
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and time.time() > exp:
+                self.delete_file(LOCK_FILE)
+                continue
+            if time.monotonic() >= deadline:
+                raise GoalError("lock_busy", "项目远程锁繁忙，请稍后重试", 1)
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(GoalError):
+                cur = _load_json(self, LOCK_FILE)
+                if cur and cur.get("token") == token:
+                    self.delete_file(LOCK_FILE)
 
 
 def _open_store(args: argparse.Namespace) -> tuple[str, LocalStore | VikingStore]:
@@ -328,23 +385,27 @@ def cli_init(a: argparse.Namespace) -> dict:
     intent = a.intent.strip()
     if not intent:
         raise GoalError("invalid_args", "intent 不能为空", 2)
-    project, store = _open_store(a)
-    if _load_json(store, GOAL_FILE) is not None and not a.force:
-        raise GoalError("already_initialized", f"项目 {project} 已初始化，如需覆盖请传 --force")
     assumptions = _parse_assumptions_json(a.assumptions_json) if a.assumptions_json is not None else []
     for raw in a.assumption:
         assumptions = _upsert_by_id(assumptions, [_parse_assumption(raw)])
     dag_raw = _parse_json_arg(a.dag_json, a.dag_file, "dag")
     nodes = _validate_dag(_extract_node_list(dag_raw)) if dag_raw is not None else []
-    goal = {
-        "project": project, "goal_rev": 1, "stage": a.stage, "intent": intent,
-        "redlines": list(a.redline), "assumptions": assumptions, "rejected_paths": [],
-        "consumed_signals": [], "decisions": [], "updated_at": _io.now_iso(), "updated_by": a.actor,
-    }
-    _write_goal(store, goal)
-    _write_dag(store, nodes)
-    if store.read_text(MEMORY_FILE) is None:
-        store.write_text(MEMORY_FILE, f"# Live Memory: {project}\n")
+    project, store = _open_store(a)
+    with store.lock("init"):
+        if _load_json(store, GOAL_FILE) is not None and not a.force:
+            raise GoalError("already_initialized", f"项目 {project} 已初始化，如需覆盖请传 --force")
+        goal = {
+            "project": project, "goal_rev": 1, "stage": a.stage, "intent": intent,
+            "redlines": list(a.redline), "assumptions": assumptions, "rejected_paths": [],
+            "consumed_signals": [], "decisions": [], "updated_at": _io.now_iso(), "updated_by": a.actor,
+        }
+        _write_goal(store, goal)
+        _write_dag(store, nodes)
+        if a.force:
+            store.delete_file(STEERING_FILE)
+            store.write_text(MEMORY_FILE, f"# Live Memory: {project}\n")
+        elif store.read_text(MEMORY_FILE) is None:
+            store.write_text(MEMORY_FILE, f"# Live Memory: {project}\n")
     return {"ok": True, "project": project, "goal_rev": 1, "stage": a.stage, "ready": compute_ready(nodes)}
 
 
@@ -358,59 +419,63 @@ def cli_update(a: argparse.Namespace) -> dict:
     if a.intent is not None and not a.intent.strip():
         raise GoalError("invalid_args", "intent 不能为空", 2)
     project, store = _open_store(a)
-    goal = _require_goal(store, project)
-    if goal["goal_rev"] != a.expect_rev:
-        raise GoalError("rev_conflict", f"版本冲突：当前 v{goal['goal_rev']}，期望 v{a.expect_rev}", 1, {"current_rev": goal["goal_rev"], "expected_rev": a.expect_rev})
-    new_rev, ts = goal["goal_rev"] + 1, _io.now_iso()
-    goal.update(goal_rev=new_rev, updated_at=ts, updated_by=a.actor)
-    if a.intent is not None:
-        goal["intent"] = a.intent.strip()
-    if a.clear_redlines:
-        goal["redlines"] = []
-    elif a.redline is not None:
-        goal["redlines"] = list(a.redline)
-    if a.stage is not None:
-        goal["stage"] = a.stage
-    if a.assumptions_json is not None:
-        goal["assumptions"] = _parse_assumptions_json(a.assumptions_json)
-    for raw in a.assumption:
-        goal["assumptions"] = _upsert_by_id(goal.get("assumptions", []), [_parse_assumption(raw)])
-    if a.reject_path is not None:
-        goal.setdefault("rejected_paths", []).append({"path": a.reject_path, "reason": a.reject_reason or "", "signal_id": None, "at_rev": new_rev, "ts": ts})
-    released: list[str] = []
-    if a.release_hold:
-        consumed = set(goal.get("consumed_signals", []))
-        for sig in _load_signals(store):
-            sid = sig.get("signal_id")
-            if sid and sid not in consumed and sig.get("level") == "hard_hold":
-                consumed.add(sid)
-                released.append(sid)
-                _record_decision(goal, sid, "release_hold", a.reject_reason or "人工解除暂停", a.actor, new_rev, ts)
-    _write_goal(store, goal)
+    with store.lock("update"):
+        goal = _require_goal(store, project)
+        if goal["goal_rev"] != a.expect_rev:
+            raise GoalError("rev_conflict", f"版本冲突：当前 v{goal['goal_rev']}，期望 v{a.expect_rev}", 1, {"current_rev": goal["goal_rev"], "expected_rev": a.expect_rev})
+        new_rev, ts = goal["goal_rev"] + 1, _io.now_iso()
+        goal.update(goal_rev=new_rev, updated_at=ts, updated_by=a.actor)
+        if a.intent is not None:
+            goal["intent"] = a.intent.strip()
+        if a.clear_redlines:
+            goal["redlines"] = []
+        elif a.redline is not None:
+            goal["redlines"] = list(a.redline)
+        if a.stage is not None:
+            goal["stage"] = a.stage
+        if a.assumptions_json is not None:
+            goal["assumptions"] = _parse_assumptions_json(a.assumptions_json)
+        for raw in a.assumption:
+            goal["assumptions"] = _upsert_by_id(goal.get("assumptions", []), [_parse_assumption(raw)])
+        if a.reject_path is not None:
+            goal.setdefault("rejected_paths", []).append({"path": a.reject_path, "reason": a.reject_reason or "", "signal_id": None, "at_rev": new_rev, "ts": ts})
+        released: list[str] = []
+        if a.release_hold:
+            consumed = set(goal.get("consumed_signals", []))
+            for sig in _load_signals(store):
+                sid = sig.get("signal_id")
+                if sid and sid not in consumed and sig.get("level") == "hard_hold":
+                    consumed.add(sid)
+                    released.append(sid)
+                    _record_decision(goal, sid, "release_hold", a.reject_reason or "人工解除暂停", a.actor, new_rev, ts)
+        _write_goal(store, goal)
     return {"ok": True, "project": project, "goal_rev": new_rev, "stage": goal["stage"], "released_holds": released}
 
 
 @_endpoint
 def cli_dag(a: argparse.Namespace) -> dict:
     project, store = _open_store(a)
-    _require_goal(store, project)
-    nodes = _load_dag_nodes(store)
     if not (a.dag_json is not None or a.dag_file is not None or a.add_nodes or a.invalidate_ids):
+        _require_goal(store, project)
+        nodes = _load_dag_nodes(store)
         return {"ok": True, "project": project, "nodes": nodes, "ready": compute_ready(nodes)}
-    raw = _parse_json_arg(a.dag_json, a.dag_file, "dag")
-    if raw is not None:
-        incoming = _extract_node_list(raw)
-        nodes = _upsert_by_id(nodes, incoming) if a.merge else incoming
-    for item in a.add_nodes:
-        nodes = _upsert_by_id(nodes, [_normalize_node(_parse_json_arg(item, None, "add-node"))])
-    if a.invalidate_ids:
-        by_id = {n["id"]: n for n in nodes}
-        for nid in a.invalidate_ids:
-            if nid not in by_id:
-                raise GoalError("node_not_found", f"节点不存在：{nid}", 3)
-            by_id[nid]["status"] = "invalidated"
-    nodes = _validate_dag(nodes)
-    _write_dag(store, nodes)
+    with store.lock("dag"):
+        _require_goal(store, project)
+        nodes = _load_dag_nodes(store)
+        raw = _parse_json_arg(a.dag_json, a.dag_file, "dag")
+        if raw is not None:
+            incoming = _extract_node_list(raw)
+            nodes = _upsert_by_id(nodes, incoming) if a.merge else incoming
+        for item in a.add_nodes:
+            nodes = _upsert_by_id(nodes, [_normalize_node(_parse_json_arg(item, None, "add-node"))])
+        if a.invalidate_ids:
+            by_id = {n["id"]: n for n in nodes}
+            for nid in a.invalidate_ids:
+                if nid not in by_id:
+                    raise GoalError("node_not_found", f"节点不存在：{nid}", 3)
+                by_id[nid]["status"] = "invalidated"
+        nodes = _validate_dag(nodes)
+        _write_dag(store, nodes)
     return {"ok": True, "project": project, "nodes": nodes, "ready": compute_ready(nodes)}
 
 
@@ -420,20 +485,21 @@ def cli_node(a: argparse.Namespace) -> dict:
     if a.status is None and a.note is None and not facts:
         raise GoalError("missing_update", "至少需要提供 --status、--note 或 --fact 之一", 2)
     project, store = _open_store(a)
-    _require_goal(store, project)
-    nodes = _load_dag_nodes(store)
-    target = next((n for n in nodes if n.get("id") == a.node_id), None)
-    if target is None:
-        raise GoalError("node_not_found", f"节点不存在：{a.node_id}", 3)
-    if a.status is not None or a.note is not None:
-        if a.status is not None:
-            target["status"] = a.status
-        if a.note is not None:
-            target["note"] = a.note
-        _write_dag(store, nodes)
-    if facts:
-        ts = _io.now_iso()
-        store.append_text(MEMORY_FILE, "".join(f"- [{ts}] [{a.node_id}] {f}\n" for f in facts))
+    with store.lock("node"):
+        _require_goal(store, project)
+        nodes = _load_dag_nodes(store)
+        target = next((n for n in nodes if n.get("id") == a.node_id), None)
+        if target is None:
+            raise GoalError("node_not_found", f"节点不存在：{a.node_id}", 3)
+        if a.status is not None or a.note is not None:
+            if a.status is not None:
+                target["status"] = a.status
+            if a.note is not None:
+                target["note"] = a.note
+            _write_dag(store, nodes)
+        if facts:
+            ts = _io.now_iso()
+            store.append_text(MEMORY_FILE, "".join(f"- [{ts}] [{a.node_id}] {f}\n" for f in facts))
     return {"ok": True, "project": project, "node": target, "ready": compute_ready(nodes), "facts_added": len(facts)}
 
 
@@ -445,15 +511,16 @@ def cli_steer(a: argparse.Namespace) -> dict:
     patch_raw = _parse_json_arg(a.dag_patch, a.dag_patch_file, "dag-patch")
     patch = _validate_dag_patch(patch_raw) if patch_raw is not None else None
     project, store = _open_store(a)
-    goal = _require_goal(store, project)
-    consumed = set(goal.get("consumed_signals", []))
-    if a.dedupe_key:
-        for existing in _load_signals(store):
-            if existing.get("signal_id") not in consumed and existing.get("dedupe_key") == a.dedupe_key:
-                return {"ok": True, "project": project, "deduped": True, "signal_id": existing["signal_id"], "level": existing["level"]}
-    signal_id = f"sig-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
-    entry = {"signal_id": signal_id, "level": a.level, "message": msg, "actor": a.actor, "broken_assumption": a.broken_assumption, "dag_patch": patch, "dedupe_key": a.dedupe_key, "ts": _io.now_iso()}
-    store.append_text(STEERING_FILE, json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+    with store.lock("steer"):
+        goal = _require_goal(store, project)
+        consumed = set(goal.get("consumed_signals", []))
+        if a.dedupe_key:
+            for existing in _load_signals(store):
+                if existing.get("signal_id") not in consumed and existing.get("dedupe_key") == a.dedupe_key:
+                    return {"ok": True, "project": project, "deduped": True, "signal_id": existing["signal_id"], "level": existing["level"]}
+        signal_id = f"sig-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+        entry = {"signal_id": signal_id, "level": a.level, "message": msg, "actor": a.actor, "broken_assumption": a.broken_assumption, "dag_patch": patch, "dedupe_key": a.dedupe_key, "ts": _io.now_iso()}
+        store.append_text(STEERING_FILE, json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
     return {"ok": True, "project": project, "deduped": False, "signal_id": signal_id, "level": a.level}
 
 
@@ -488,46 +555,47 @@ def cli_decide(a: argparse.Namespace) -> dict:
     cli_patch_raw = _parse_json_arg(a.dag_patch, a.dag_patch_file, "dag-patch")
     cli_patch = _validate_dag_patch(cli_patch_raw) if cli_patch_raw is not None else None
     project, store = _open_store(a)
-    goal = _require_goal(store, project)
-    sig = next((s for s in _load_signals(store) if s.get("signal_id") == a.signal_id), None)
-    if sig is None:
-        raise GoalError("signal_not_found", f"信号不存在：{a.signal_id}", 3)
-    if a.signal_id in set(goal.get("consumed_signals", [])):
-        raise GoalError("already_decided", f"信号已处理：{a.signal_id}")
-    if sig.get("level") == "hard_hold" and a.actor != "human":
-        raise GoalError("permission_denied", "仅 human 可处理 hard_hold 信号", 2)
-    nodes = _load_dag_nodes(store)
-    new_rev, ts = goal["goal_rev"] + 1, _io.now_iso()
-    goal.update(goal_rev=new_rev, updated_at=ts, updated_by=a.actor)
-    if a.dismiss:
-        _record_decision(goal, a.signal_id, "dismiss", reason, a.actor, new_rev, ts)
+    with store.lock("decide"):
+        goal = _require_goal(store, project)
+        sig = next((s for s in _load_signals(store) if s.get("signal_id") == a.signal_id), None)
+        if sig is None:
+            raise GoalError("signal_not_found", f"信号不存在：{a.signal_id}", 3)
+        if a.signal_id in set(goal.get("consumed_signals", [])):
+            raise GoalError("already_decided", f"信号已处理：{a.signal_id}")
+        if sig.get("level") == "hard_hold" and a.actor != "human":
+            raise GoalError("permission_denied", "仅 human 可处理 hard_hold 信号", 2)
+        nodes = _load_dag_nodes(store)
+        new_rev, ts = goal["goal_rev"] + 1, _io.now_iso()
+        goal.update(goal_rev=new_rev, updated_at=ts, updated_by=a.actor)
+        if a.dismiss:
+            _record_decision(goal, a.signal_id, "dismiss", reason, a.actor, new_rev, ts)
+            _write_goal(store, goal)
+            return {"ok": True, "project": project, "signal_id": a.signal_id, "decision": "dismiss", "goal_rev": new_rev, "ready": compute_ready(nodes)}
+        patch = cli_patch if cli_patch is not None else _validate_dag_patch(sig.get("dag_patch") or {})
+        updated_nodes = copy.deepcopy(nodes)
+        invalidate_ids, broken, invalidated = set(patch.get("invalidate") or []), sig.get("broken_assumption"), []
+        for n in updated_nodes:
+            if n.get("status") not in {"done", "invalidated"} and (n["id"] in invalidate_ids or (broken and broken in n.get("assumes", []))):
+                n["status"] = "invalidated"
+                invalidated.append(n["id"])
+        by_id = {n["id"]: n for n in updated_nodes}
+        for upd in patch.get("update_nodes") or []:
+            if not isinstance(upd, dict) or not upd.get("id"):
+                raise GoalError("invalid_dag_patch", "update_nodes 每项必须包含 id", 2)
+            if upd["id"] not in by_id:
+                raise GoalError("node_not_found", f"节点不存在：{upd['id']}", 3)
+            for key in ("kind", "title", "depends_on", "assumes", "status", "note"):
+                if key in upd:
+                    by_id[upd["id"]][key] = upd[key]
+        if patch.get("add_nodes"):
+            updated_nodes = _upsert_by_id(updated_nodes, [_normalize_node(item) for item in patch["add_nodes"]])
+        updated_nodes = _validate_dag(updated_nodes)
+        if invalidated or patch.get("rejected_path"):
+            goal.setdefault("rejected_paths", []).append({
+                "path": patch.get("rejected_path") or ",".join(invalidated),
+                "reason": reason or sig.get("message", ""), "signal_id": a.signal_id, "at_rev": new_rev, "ts": ts,
+            })
+        _record_decision(goal, a.signal_id, "accept", reason, a.actor, new_rev, ts)
+        _write_dag(store, updated_nodes)
         _write_goal(store, goal)
-        return {"ok": True, "project": project, "signal_id": a.signal_id, "decision": "dismiss", "goal_rev": new_rev, "ready": compute_ready(nodes)}
-    patch = cli_patch if cli_patch is not None else _validate_dag_patch(sig.get("dag_patch") or {})
-    updated_nodes = copy.deepcopy(nodes)
-    invalidate_ids, broken, invalidated = set(patch.get("invalidate") or []), sig.get("broken_assumption"), []
-    for n in updated_nodes:
-        if n.get("status") not in {"done", "invalidated"} and (n["id"] in invalidate_ids or (broken and broken in n.get("assumes", []))):
-            n["status"] = "invalidated"
-            invalidated.append(n["id"])
-    by_id = {n["id"]: n for n in updated_nodes}
-    for upd in patch.get("update_nodes") or []:
-        if not isinstance(upd, dict) or not upd.get("id"):
-            raise GoalError("invalid_dag_patch", "update_nodes 每项必须包含 id", 2)
-        if upd["id"] not in by_id:
-            raise GoalError("node_not_found", f"节点不存在：{upd['id']}", 3)
-        for key in ("kind", "title", "depends_on", "assumes", "status", "note"):
-            if key in upd:
-                by_id[upd["id"]][key] = upd[key]
-    if patch.get("add_nodes"):
-        updated_nodes = _upsert_by_id(updated_nodes, [_normalize_node(item) for item in patch["add_nodes"]])
-    updated_nodes = _validate_dag(updated_nodes)
-    if invalidated or patch.get("rejected_path"):
-        goal.setdefault("rejected_paths", []).append({
-            "path": patch.get("rejected_path") or ",".join(invalidated),
-            "reason": reason or sig.get("message", ""), "signal_id": a.signal_id, "at_rev": new_rev, "ts": ts,
-        })
-    _record_decision(goal, a.signal_id, "accept", reason, a.actor, new_rev, ts)
-    _write_dag(store, updated_nodes)
-    _write_goal(store, goal)
-    return {"ok": True, "project": project, "signal_id": a.signal_id, "decision": "accept", "goal_rev": new_rev, "invalidated": invalidated, "ready": compute_ready(updated_nodes)}
+        return {"ok": True, "project": project, "signal_id": a.signal_id, "decision": "accept", "goal_rev": new_rev, "invalidated": invalidated, "ready": compute_ready(updated_nodes)}
