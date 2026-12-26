@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from . import _io, config as _config, paths as _paths
+from . import _io, config as _config, goal as _goal, hosts as _hosts, paths as _paths
 
 
 META_FILENAME = "meta.json"
@@ -232,7 +232,20 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
             else _config.DEFAULT_BRIEF_LOCAL_LAYOUT
         )
 
-    sync_mode = _pick("sync_mode", ENV_SYNC_MODE, bcfg.sync_mode) or "none"
+    raw_mode = _arg_opt(args, "mode")
+    is_subagent_pack = (
+        raw_mode == "subagent"
+        or (raw_mode == "auto" and not _arg_opt(args, "to_key") and bool(_arg_opt(args, "project")))
+    )
+    explicit_sync_choice = (
+        _arg_opt(args, "sync_mode") is not None
+        or _env_opt(ENV_SYNC_MODE) is not None
+        or bool(getattr(args, "sync", False))
+    )
+    if is_subagent_pack and not explicit_sync_choice:
+        sync_mode = "none"
+    else:
+        sync_mode = _pick("sync_mode", ENV_SYNC_MODE, bcfg.sync_mode) or "none"
     if sync_mode not in _config.SUPPORTED_BRIEF_SYNC_MODES:
         raise BriefError(
             "invalid_sync_config",
@@ -1476,11 +1489,125 @@ def _validate_synced_repo_paths(
         )
 
 
+def _resolve_pack_mode(args: argparse.Namespace) -> str:
+    raw_mode = _arg_opt(args, "mode") or "auto"
+    if raw_mode not in ("auto", "subagent", "thread"):
+        raise BriefError(
+            "invalid_mode",
+            f"不支持的 --mode：{raw_mode!r}（可选 auto/subagent/thread）",
+            exit_code=2,
+        )
+    if raw_mode != "auto":
+        return raw_mode
+    if _arg_opt(args, "to_key"):
+        return "thread"
+    if _arg_opt(args, "project"):
+        return "subagent"
+    return "thread"
+
+
+def _render_goal_header_md(goal: dict, node: dict | None) -> str:
+    """把项目目标、硬红线、前提假设与停步条件渲染到 BRIEF.md 顶部。"""
+    redlines = [f"  - {r}" for r in (goal.get("redlines") or [])] or ["  - （无）"]
+    node_assumes = set((node or {}).get("assumes") or [])
+    assumption_lines: list[str] = []
+    seen_ids: set[str] = set()
+    all_assumptions = list(goal.get("assumptions") or [])
+    ordered = [a for a in all_assumptions if a.get("id") in node_assumes] + [
+        a for a in all_assumptions if a.get("id") not in node_assumes
+    ]
+    for item in ordered:
+        aid = str(item.get("id") or "")
+        seen_ids.add(aid)
+        tag = "[节点关联] " if aid in node_assumes else ""
+        text = str(item.get("text") or "").strip()
+        stop_if = str(item.get("stop_if") or "").strip()
+        suffix = f"（停步条件：{stop_if}）" if stop_if else ""
+        assumption_lines.append(f"  - {tag}`{aid}`：{text}{suffix}")
+    for aid in sorted(node_assumes - seen_ids):
+        assumption_lines.append(f"  - [节点关联] `{aid}`：（目标卡未定义详情）")
+    if not assumption_lines:
+        assumption_lines.append("  - （无）")
+
+    lines = [
+        "## 项目目标与停步条件",
+        "",
+        f"- **项目**：`{goal.get('project')}`",
+        f"- **目标版本**：`v{goal.get('goal_rev')}`",
+    ]
+    if node:
+        lines.append(f"- **节点**：`{node.get('id')}`（{node.get('title') or node.get('id')}）")
+    lines.extend(
+        [
+            f"- **核心目标**：{goal.get('intent') or ''}",
+            "- **硬红线**：",
+            *redlines,
+            "- **前提假设与停步条件**：",
+            *assumption_lines,
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _build_subagent_spawn_message(
+    *,
+    brief_id: str,
+    summary: str,
+    brief_path: str | None,
+    exp_path: str | None,
+    extra_paths: list[str],
+    project: str | None,
+    node_id: str | None,
+    goal_rev: int | None,
+    role: str,
+) -> str:
+    """生成给无父会话历史子代理使用的自包含中文短指令（不含 [DISPATCH] 头）。"""
+    title = f"任务：{summary}"
+    if project:
+        tag = f"项目 {project}"
+        if node_id:
+            tag += f" / 节点 {node_id}"
+        if goal_rev is not None:
+            tag += f" / 目标 v{goal_rev}"
+        title += f"（{tag}）"
+
+    read_items: list[str] = []
+    if brief_path:
+        read_items.append(brief_path)
+    if exp_path and role == "implement":
+        read_items.append(exp_path)
+    for item in extra_paths:
+        if item not in read_items:
+            read_items.append(item)
+
+    lines = [title]
+    if read_items:
+        lines.append("必读文件：" + "、".join(read_items))
+    target_ref = shlex.quote(brief_path or brief_id)
+    lines.append(
+        "若现场事实与 BRIEF.md 顶部「前提假设与停步条件」冲突，立即停手并运行："
+        f'npc brief record --brief {target_ref} --status BLOCKED --fact "<客观事实>" --summary "<原因>"'
+    )
+    lines.append(
+        "完成后运行："
+        f'npc brief record --brief {target_ref} --status DONE --summary "<简明结论>" [--fact "<关键事实>"]，'
+        "通过校验后仅返回单段结果摘要与产物路径。"
+    )
+    return "\n".join(lines)
+
+
 def _pack(args: argparse.Namespace) -> dict:
     slug = _validate_slug(args.slug)
     summary = (_arg_opt(args, "summary") or _arg_opt(args, "goal") or "").strip()
     if not summary:
         raise BriefError("missing_summary", "必须提供 --summary 或 --goal", exit_code=2)
+
+    effective_mode = _resolve_pack_mode(args)
+    project = _arg_opt(args, "project")
+    node_id = _arg_opt(args, "node")
+    if node_id and not project:
+        raise BriefError("invalid_args", "--node 需要与 --project 一起使用", exit_code=2)
 
     hop = args.hop
     if hop < 1 or hop > 3:
@@ -1513,6 +1640,41 @@ def _pack(args: argparse.Namespace) -> dict:
         body_text = args.body
 
     eff = _resolve_effective_config(args)
+
+    # 解析当前宿主与子代理启动提示（CLI --harness > [host].name > 环境变量 > generic）
+    harness_override = _arg_opt(args, "harness")
+    if harness_override and harness_override.lower() == "auto":
+        harness_override = None
+    cfg_host = eff.loaded_config.host
+    resolved_host = _hosts.resolve_host(
+        harness_override or cfg_host.name,
+        cfg_host.session_dir,
+    )
+    detected_host = resolved_host.name
+    dispatch_hint = _hosts.dispatch_hint_for_host(detected_host, role=args.role)
+
+    # 若绑定项目目标，读取目标上下文、拦截 hard_hold，并校验/激活节点
+    local_goal_dir_raw = _arg_opt(args, "local_goal_dir")
+    local_goal_dir_resolved = (
+        str(Path(local_goal_dir_raw).expanduser().resolve())
+        if local_goal_dir_raw
+        else None
+    )
+    packed_goal_rev: int | None = None
+    goal_header_md: str = ""
+    if project:
+        try:
+            proj_name, goal_store = _goal.open_store(
+                project,
+                local_dir=local_goal_dir_resolved,
+                config_path=_arg_opt(args, "config"),
+            )
+            goal_ctx = _goal.prepare_brief_goal(goal_store, proj_name, node_id=node_id)
+        except _goal.GoalError as e:
+            raise BriefError(e.code, e.message, exit_code=e.exit_code) from e
+        project = proj_name
+        packed_goal_rev = goal_ctx["goal"]["goal_rev"]
+        goal_header_md = _render_goal_header_md(goal_ctx["goal"], goal_ctx["node"])
 
     # 解析可选 T3 mesh（仅当 --to 与 mesh_file 同时提供）
     mesh_info = _resolve_mesh_target(eff.mesh_file, _arg_opt(args, "to_key"))
@@ -1555,12 +1717,13 @@ def _pack(args: argparse.Namespace) -> dict:
 
     exp_injected = 0
     exp_skipped: str | None = None
+    exp_path_out: str | None = None
     brief_path: str | None = None
     brief_sha256: str | None = None
     final_paths: list[str] = []
 
     def _write_pack_files() -> None:
-        nonlocal exp_injected, exp_skipped, brief_path, brief_sha256, final_paths
+        nonlocal exp_injected, exp_skipped, exp_path_out, brief_path, brief_sha256, final_paths
         _validate_synced_repo_paths(
             eff, raw_paths, brief_dir=brief_dir, enabled=(will_sync_now or eff.sync_mode == "branch-mr")
         )
@@ -1569,12 +1732,13 @@ def _pack(args: argparse.Namespace) -> dict:
 
         brief_md_file = brief_dir / BRIEF_FILENAME
         if body_text is not None:
-            _atomic_write_text(brief_md_file, body_text)
+            content = f"{goal_header_md}\n{body_text}" if goal_header_md else body_text
+            _atomic_write_text(brief_md_file, content)
             brief_path = str(brief_md_file)
             brief_sha256 = _sha256_file(brief_md_file)
             if brief_path not in final_paths:
                 final_paths.append(brief_path)
-        elif eff.repo_path is not None:
+        elif eff.repo_path is not None or project is not None or effective_mode == "subagent":
             thin_md = _render_pointer_brief_md(
                 brief_id=task_id,
                 slug=slug,
@@ -1590,7 +1754,8 @@ def _pack(args: argparse.Namespace) -> dict:
                 reply_chain=reply_chain,
                 created_at=created_at,
             )
-            _atomic_write_text(brief_md_file, thin_md)
+            content = f"{goal_header_md}\n{thin_md}" if goal_header_md else thin_md
+            _atomic_write_text(brief_md_file, content)
             brief_path = str(brief_md_file)
             brief_sha256 = _sha256_file(brief_md_file)
             if brief_path not in final_paths:
@@ -1603,6 +1768,7 @@ def _pack(args: argparse.Namespace) -> dict:
             slug=slug,
             summary=summary,
         )
+        exp_path_out = exp_path
         if exp_path and exp_path not in final_paths:
             final_paths.append(exp_path)
 
@@ -1612,6 +1778,12 @@ def _pack(args: argparse.Namespace) -> dict:
             "slug": slug,
             "trace": trace,
             "role": args.role,
+            "mode": effective_mode,
+            "detected_host": detected_host,
+            "project": project,
+            "node_id": node_id,
+            "packed_goal_rev": packed_goal_rev,
+            "local_goal_dir": local_goal_dir_resolved,
             "summary": summary,
             "host": eff.host,
             "storage_mode": eff.storage_mode,
@@ -1668,21 +1840,34 @@ def _pack(args: argparse.Namespace) -> dict:
 
     pointer = _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_path, sync_info["sync_commit"])
 
-    spawn_message = _build_spawn_message(
-        brief_id=task_id,
-        summary=summary,
-        paths=final_paths,
-        trace=trace,
-        hop=hop,
-        from_key=from_key,
-        to_key=to_key,
-        reply_chain=reply_chain,
-        sync_commit=sync_info["sync_commit"],
-        sync_hint=sync_hint,
-        mr_url=sync_info["mr_url"],
-        storage_mode=eff.storage_mode,
-        repo_path=eff.repo_path,
-    )
+    if effective_mode == "subagent":
+        spawn_message = _build_subagent_spawn_message(
+            brief_id=task_id,
+            summary=summary,
+            brief_path=brief_path,
+            exp_path=exp_path_out,
+            extra_paths=raw_paths,
+            project=project,
+            node_id=node_id,
+            goal_rev=packed_goal_rev,
+            role=args.role,
+        )
+    else:
+        spawn_message = _build_spawn_message(
+            brief_id=task_id,
+            summary=summary,
+            paths=final_paths,
+            trace=trace,
+            hop=hop,
+            from_key=from_key,
+            to_key=to_key,
+            reply_chain=reply_chain,
+            sync_commit=sync_info["sync_commit"],
+            sync_hint=sync_hint,
+            mr_url=sync_info["mr_url"],
+            storage_mode=eff.storage_mode,
+            repo_path=eff.repo_path,
+        )
 
     out: dict = {
         "ok": True,
@@ -1691,6 +1876,9 @@ def _pack(args: argparse.Namespace) -> dict:
         "slug": slug,
         "trace": trace,
         "role": args.role,
+        "mode": effective_mode,
+        "detected_host": detected_host,
+        "dispatch_hint": dispatch_hint,
         "summary": summary,
         "host": eff.host,
         "timezone": eff.timezone,
@@ -1711,6 +1899,10 @@ def _pack(args: argparse.Namespace) -> dict:
         "spawn_bytes": len(spawn_message.encode("utf-8")),
         **sync_info,
     }
+    if project:
+        out["project"] = project
+        out["goal_rev"] = packed_goal_rev
+        out["node_id"] = node_id
     if exp_skipped is not None:
         out["experience_skipped"] = exp_skipped
     if len(summary) > SUMMARY_WARN_CHARS:
@@ -2265,6 +2457,30 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         "spawn_bytes": len(callback_message.encode("utf-8")),
         **sync_info,
     }
+    meta_project = meta.get("project")
+    if meta_project:
+        raw_facts = [str(f).strip() for f in (getattr(args, "facts", None) or []) if str(f).strip()]
+        local_goal_dir = _arg_opt(args, "local_goal_dir") or meta.get("local_goal_dir")
+        try:
+            proj_name, goal_store = _goal.open_store(
+                str(meta_project),
+                local_dir=str(local_goal_dir) if local_goal_dir else None,
+                config_path=_arg_opt(args, "config"),
+            )
+            goal_sync = _goal.sync_from_brief_record(
+                goal_store,
+                proj_name,
+                brief_id=brief_id,
+                status=args.status,
+                summary=args.summary,
+                node_id=meta.get("node_id"),
+                packed_goal_rev=meta.get("packed_goal_rev"),
+                facts=raw_facts,
+            )
+            out.update(goal_sync)
+        except Exception as exc:
+            out["goal_synced"] = False
+            out["goal_sync_warning"] = str(exc)
     if len(args.summary) > SUMMARY_WARN_CHARS:
         out["warning"] = "summary_long_prefer_file"
     if sync_hint:

@@ -34,7 +34,36 @@ from pathlib import Path
 from . import _io
 
 
-SUPPORTED_INSTALL_HOSTS = ("claude", "codex")
+SUPPORTED_INSTALL_HOSTS = (
+    "claude",
+    "codex",
+    "agents",
+    "gemini",
+    "t3",
+    "antigravity",
+    "cursor",
+    "pi",
+    "opencode",
+    "orca",
+    "auto",
+)
+
+# 宿主别名归一化（均安装到同一共享目录）
+_HOST_ALIASES: dict[str, str] = {
+    "t3": "gemini",
+    "antigravity": "gemini",
+}
+
+# --host auto 探测已安装宿主时检查的配置根目录（不新建未安装宿主的目录）
+_AUTO_HOST_ROOTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("claude", (".claude",)),
+    ("codex", (".codex",)),
+    ("gemini", (".gemini", "config")),
+    ("cursor", (".cursor",)),
+    ("pi", (".pi",)),
+    ("opencode", (".config", "opencode")),
+    ("orca", (".orca",)),
+)
 
 # kind：command（显式触发的工作流）| skill（可自动触发）| agent（coder 执行体定义）
 _KINDS = ("command", "skill", "agent")
@@ -49,6 +78,12 @@ class Playbook:
 
 
 PLAYBOOKS: tuple[Playbook, ...] = (
+    Playbook(
+        name="spine-goal",
+        kind="skill",
+        file="spine-goal.md",
+        summary="面向日常多步骤开发、排障与分析的轻量目标工作流（npc goal + npc brief）",
+    ),
     Playbook(
         name="spine-run",
         kind="command",
@@ -152,21 +187,103 @@ def _install_target(pb: Playbook, host: str | None, dest: Path | None, home: Pat
     """单个 playbook 的安装目标路径；该宿主无对应机制返回 None（记 skipped）。"""
     if dest is not None:
         return dest / f"{pb.name}.md"
-    if host == "claude":
+    norm_host = _HOST_ALIASES.get(host, host) if host else None
+    if norm_host == "claude":
         if pb.kind == "command":
             return home / ".claude" / "commands" / f"{pb.name}.md"
         if pb.kind == "skill":
             return home / ".claude" / "skills" / pb.name / "SKILL.md"
         return home / ".claude" / "agents" / f"{pb.name}.md"
-    if host == "codex":
+    if norm_host == "codex":
         if pb.kind == "agent":
             return None  # Codex CLI 无自定义 subagent 文件机制
-        if pb.name == "spine-run":
+        if pb.name in ("spine-run", "spine-goal"):
             return home / ".codex" / "skills" / pb.name / "SKILL.md"
         return home / ".codex" / "prompts" / f"{pb.name}.md"
+    if norm_host == "agents":
+        if pb.kind == "agent":
+            return None
+        return home / ".agents" / "skills" / pb.name / "SKILL.md"
+    if norm_host == "gemini":
+        if pb.kind == "agent":
+            return None
+        return home / ".gemini" / "config" / "skills" / pb.name / "SKILL.md"
+    if norm_host == "cursor":
+        if pb.kind == "agent":
+            return None
+        return home / ".cursor" / "skills" / pb.name / "SKILL.md"
+    if norm_host == "pi":
+        if pb.kind == "agent":
+            return None
+        return home / ".pi" / "agent" / "skills" / pb.name / "SKILL.md"
+    if norm_host == "opencode":
+        if pb.kind == "agent":
+            return None
+        return home / ".config" / "opencode" / "skills" / pb.name / "SKILL.md"
+    if norm_host == "orca":
+        if pb.kind == "agent":
+            return None
+        return home / ".orca" / "skills" / pb.name / "SKILL.md"
     raise PlaybookError(
         f"未知 install host：{host!r}（可选 {'/'.join(SUPPORTED_INSTALL_HOSTS)}，或改用 --dest DIR）"
     )
+
+
+def _write_playbook_file(target: Path, content: str, *, written_real: set[Path] | None = None) -> tuple[bool, bool]:
+    """安全写入 playbook 文件。返回 ``(replaced, reused_symlink)``。
+
+    - 若 ``target``（或其上级目录）是指向同源物理文件的符号链接，且本次已写入该物理文件，
+      则直接复用符号链接，不做自覆盖或破坏链接。
+    - 若 ``target`` 本身是符号链接且尚未写入对应物理文件，则原子写入其解析后的真实路径，
+      保留符号链接本身。
+    """
+    resolved = target.resolve()
+    if written_real is not None and resolved in written_real:
+        return True, True
+    existed = target.exists() or target.is_symlink()
+    write_path = resolved if target.is_symlink() else target
+    write_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = write_path.with_suffix(write_path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, write_path)
+    if written_real is not None:
+        written_real.add(resolved)
+    return existed, False
+
+
+def _install_for_host(
+    selected: list[Playbook],
+    host: str,
+    home: Path,
+    *,
+    written_real: set[Path] | None = None,
+    include_host: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    installed: list[dict] = []
+    skipped: list[dict] = []
+    for pb in selected:
+        target = _install_target(pb, host, None, home)
+        if target is None:
+            item: dict = {"name": pb.name, "reason": f"host {host} 无 {pb.kind} 机制"}
+            if include_host:
+                item["host"] = host
+            skipped.append(item)
+            continue
+        existed, reused_symlink = _write_playbook_file(
+            target, read_text(pb), written_real=written_real
+        )
+        entry: dict = {
+            "name": pb.name,
+            "kind": pb.kind,
+            "path": str(target),
+            "replaced": existed,
+        }
+        if include_host:
+            entry["host"] = host
+        if reused_symlink:
+            entry["reused_symlink"] = True
+        installed.append(entry)
+    return installed, skipped
 
 
 def install(
@@ -176,10 +293,10 @@ def install(
     dest: Path | None,
     home: Path | None = None,
 ) -> dict:
-    """物化 playbooks 到宿主目录。返回 ``{ok, host|dest, installed[], skipped[]}``。
+    """将 playbooks 安装到宿主目录。返回 ``{ok, host|dest, installed[], skipped[]}``。
 
-    幂等：目标已存在则覆盖（playbook 内容以 npc 包内版本为准，升级 npc 后重跑
-    install 即同步）。
+    幂等：目标已存在则覆盖（内容以 npc 包内版本为准，升级 npc 后重跑 install 即同步）。
+    ``host="auto"`` 时始终安装到 ``~/.agents/skills/``，并仅同步家目录下已存在的宿主配置目录。
     """
     if (host is None) == (dest is None):
         raise PlaybookError("--host 与 --dest 必须二选一")
@@ -190,23 +307,44 @@ def install(
 
     installed: list[dict] = []
     skipped: list[dict] = []
-    for pb in selected:
-        target = _install_target(pb, host, dest, h)
-        if target is None:
-            skipped.append({"name": pb.name, "reason": f"host {host} 无 {pb.kind} 机制"})
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        existed = target.is_file()
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(read_text(pb), encoding="utf-8")
-        os.replace(tmp, target)
-        installed.append(
-            {"name": pb.name, "kind": pb.kind, "path": str(target), "replaced": existed}
+    detected_hosts: list[str] = []
+
+    if dest is not None:
+        for pb in selected:
+            target = _install_target(pb, None, dest, h)
+            assert target is not None
+            existed, _ = _write_playbook_file(target, read_text(pb))
+            installed.append(
+                {"name": pb.name, "kind": pb.kind, "path": str(target), "replaced": existed}
+            )
+    elif host == "auto":
+        written_real: set[Path] = set()
+        detected_hosts.append("agents")
+        ins, skp = _install_for_host(
+            selected, "agents", h, written_real=written_real, include_host=True
         )
+        installed.extend(ins)
+        skipped.extend(skp)
+        for cand_host, parts in _AUTO_HOST_ROOTS:
+            if not h.joinpath(*parts).is_dir():
+                continue
+            detected_hosts.append(cand_host)
+            ins, skp = _install_for_host(
+                selected, cand_host, h, written_real=written_real, include_host=True
+            )
+            installed.extend(ins)
+            skipped.extend(skp)
+    else:
+        assert host is not None
+        ins, skp = _install_for_host(selected, host, h)
+        installed.extend(ins)
+        skipped.extend(skp)
 
     result: dict = {"ok": True, "installed": installed, "skipped": skipped}
     if host:
         result["host"] = host
+    if host == "auto":
+        result["detected_hosts"] = detected_hosts
     if dest:
         result["dest"] = str(dest)
     return result

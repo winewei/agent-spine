@@ -1320,7 +1320,9 @@ exit code:
 """,
     )
     p_pb_install.add_argument(
-        "--host", default=None, help="目标宿主预置：claude | codex"
+        "--host",
+        default=None,
+        help="目标宿主：claude | codex | agents | gemini(t3/antigravity) | cursor | pi | opencode | orca | auto",
     )
     p_pb_install.add_argument(
         "--dest", default=None, help="任意目标目录（与 --host 二选一）"
@@ -2310,8 +2312,18 @@ exit code:
         "--role",
         choices=["implement", "review", "triage"],
         default="implement",
-        help="任务角色（review 物理禁用经验召回）",
+        help="任务角色（review 不注入历史经验）",
     )
+    p_brief_pack.add_argument("--project", default=None, help="绑定项目目标（写入目标与停步条件）")
+    p_brief_pack.add_argument("--node", default=None, help="绑定依赖图节点 ID（需与 --project 同用）")
+    p_brief_pack.add_argument(
+        "--mode",
+        choices=["auto", "subagent", "thread"],
+        default="auto",
+        help="生成模式（auto：无 --to 且绑定 --project 时用 subagent；默认本地写）",
+    )
+    p_brief_pack.add_argument("--harness", default=None, help="显式指定宿主环境（覆盖自动探测）")
+    p_brief_pack.add_argument("--local-goal-dir", default=None, help="本地目标存储目录（覆盖远程 OpenViking）")
     p_brief_pack.add_argument("--from", dest="from_key", default=None, help="发送方标识")
     p_brief_pack.add_argument("--to", dest="to_key", default=None, help="接收方标识")
     p_brief_pack.add_argument("--hop", type=int, default=1, help="转发跳数（1..3，默认 1）")
@@ -2373,6 +2385,14 @@ exit code:
     p_brief_record.add_argument("--run-verify", action="store_true", help="强制执行 meta.json 中的 verify_cmd")
     p_brief_record.add_argument("--skip-verify-reason", default=None, help="跳过 verify_cmd 的原因（与 --run-verify 互斥）")
     p_brief_record.add_argument("--verify-timeout", type=int, default=300, help="verify_cmd 超时秒数")
+    p_brief_record.add_argument(
+        "--fact",
+        dest="facts",
+        action="append",
+        default=[],
+        help="现场新发现的客观事实（可重复，写入项目 live-memory.md；BLOCKED 时触发偏离提醒）",
+    )
+    p_brief_record.add_argument("--local-goal-dir", default=None, help="本地目标存储目录（覆盖 meta 与远程配置）")
     p_brief_record.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
     p_brief_record.add_argument("--host", default=None, help="覆盖 [brief].host")
     p_brief_record.add_argument(
