@@ -1677,23 +1677,26 @@ def _pack(args: argparse.Namespace) -> dict:
         if repo_root_for_pack is not None
         else None
     )
+    orig_raw_paths: list[str] = []
     raw_paths: list[str] = []
     for item in (getattr(args, "paths", None) or []):
         if not item:
             continue
         p_str, sha = _split_path_sha(item)
+        orig_raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
+        norm_p_str = p_str
         if repo_root_for_pack is not None:
             p = Path(p_str).expanduser()
             if not p.is_absolute():
                 p_res = (Path.cwd() / p).resolve()
                 if p_res.is_relative_to(repo_root_for_pack) and p_res != repo_root_for_pack:
-                    p_str = p_res.relative_to(repo_root_for_pack).as_posix()
+                    norm_p_str = p_res.relative_to(repo_root_for_pack).as_posix()
                 elif (
                     wt_root_for_pack is not None
                     and p_res.is_relative_to(wt_root_for_pack)
                     and p_res != wt_root_for_pack
                 ):
-                    p_str = str(p_res)
+                    norm_p_str = str(p_res)
                 else:
                     matched_rel = (
                         _match_repo_relative_sha(repo_root_for_pack, p_str, sha, p_res)
@@ -1701,10 +1704,10 @@ def _pack(args: argparse.Namespace) -> dict:
                         else None
                     )
                     if matched_rel is not None:
-                        p_str = matched_rel
+                        norm_p_str = matched_rel
                     elif p_res.exists() or p_res.parent.is_dir():
-                        p_str = str(p_res)
-        raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
+                        norm_p_str = str(p_res)
+        raw_paths.append(f"{norm_p_str}@{sha}" if sha else norm_p_str)
 
     sync_hint = ""
     if cross_host and (eff.sync_mode == "none" or (eff.sync_mode == "auto" and eff.repo_path is None)):
@@ -1748,7 +1751,7 @@ def _pack(args: argparse.Namespace) -> dict:
     def _write_pack_files() -> None:
         nonlocal exp_injected, exp_skipped, brief_path, brief_sha256, final_paths
         _validate_synced_repo_paths(
-            eff, raw_paths, brief_dir=brief_dir, enabled=validate_synced_paths
+            eff, orig_raw_paths, brief_dir=brief_dir, enabled=validate_synced_paths
         )
         brief_dir.mkdir(parents=True, exist_ok=True)
         final_paths = list(raw_paths)
@@ -3004,25 +3007,24 @@ def _reverify_pending_done_tasks(
     verified_head_sha = (
         _run_git(wt_root, "rev-parse", "HEAD").stdout.strip() if has_head else None
     )
-    tmp_wt = Path(
-        tempfile.mkdtemp(
-            prefix="npc-brief-sync-verify-" if has_head else "npc-brief-sync-verify-empty-"
-        )
-    )
     failed_briefs: list[str] = []
     touched_rel_dirs: list[str] = []
     passing_count = 0
-    try:
-        if has_head:
-            add_wt = _run_git(wt_root, "worktree", "add", "--detach", str(tmp_wt), "HEAD")
-            if add_wt.returncode != 0:
-                raise BriefError(
-                    "git_sync_failed",
-                    f"创建干净复验 worktree 失败：{_git_err_detail(add_wt)}",
-                    exit_code=1,
-                )
-
-        for rel_dir, brief_dir, meta, result_data, verify_cmd, verify_cwd in candidates:
+    for rel_dir, brief_dir, meta, result_data, verify_cmd, verify_cwd in candidates:
+        tmp_wt = Path(
+            tempfile.mkdtemp(
+                prefix="npc-brief-sync-verify-" if has_head else "npc-brief-sync-verify-empty-"
+            )
+        )
+        try:
+            if has_head:
+                add_wt = _run_git(wt_root, "worktree", "add", "--detach", str(tmp_wt), "HEAD")
+                if add_wt.returncode != 0:
+                    raise BriefError(
+                        "git_sync_failed",
+                        f"创建干净复验 worktree 失败：{_git_err_detail(add_wt)}",
+                        exit_code=1,
+                    )
             rel_cwd = verify_cwd.relative_to(wt_root)
             clean_cwd = (tmp_wt / rel_cwd) if (tmp_wt / rel_cwd).is_dir() else tmp_wt
             rc, log_text = _execute_verify_cmd(verify_cmd, clean_cwd, verify_timeout)
@@ -3048,10 +3050,10 @@ def _reverify_pending_done_tasks(
                 }
                 _atomic_write_json(brief_dir / RESULT_JSON_FILENAME, updated_payload)
                 passing_count += 1
-    finally:
-        if has_head:
-            _run_git(wt_root, "worktree", "remove", "--force", str(tmp_wt))
-        shutil.rmtree(tmp_wt, ignore_errors=True)
+        finally:
+            if has_head:
+                _run_git(wt_root, "worktree", "remove", "--force", str(tmp_wt))
+            shutil.rmtree(tmp_wt, ignore_errors=True)
 
     verified_unborn = (not has_head) and passing_count > 0
     return failed_briefs, verified_head_sha, passing_count, verified_unborn, touched_rel_dirs

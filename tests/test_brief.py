@@ -5281,3 +5281,147 @@ def test_brief_sync_reverifies_unpushed_done_after_pull_rebase(
     assert not (Path(pack_out["brief_dir"]) / "DONE").exists()
     res_local = json.loads((Path(pack_out["brief_dir"]) / "RESULT.json").read_text(encoding="utf-8"))
     assert res_local["status"] == "VERIFY_FAILED"
+
+
+def test_brief_sync_reverify_isolates_worktrees_between_tasks(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    repo_a = clones["host-a"]
+    (repo_a / "code.txt").write_text("broken", encoding="utf-8")
+    _git(repo_a, "add", "code.txt")
+    _git(repo_a, "commit", "-m", "broken code")
+    _git(repo_a, "push", "origin", "main")
+    monkeypatch.chdir(repo_a)
+
+    # Task 1 mutates code.txt in its cwd to 'good' and exits 0
+    cmd1 = "python3 -c 'import pathlib; pathlib.Path(\"code.txt\").write_text(\"good\")'"
+    # Task 2 expects code.txt to be 'good' (would falsely pass if worktree were shared!)
+    cmd2 = "python3 -c 'import pathlib; assert pathlib.Path(\"code.txt\").read_text() == \"good\"'"
+
+    code, p1 = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "wt-iso-1",
+            "--summary",
+            "task 1 mutates worktree",
+            "--verify",
+            cmd1,
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, p2 = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "wt-iso-2",
+            "--summary",
+            "task 2 must not see task 1 mutation",
+            "--verify",
+            cmd2,
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, _ = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            p1["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "task 1 done",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, _ = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            p2["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "task 2 falsely done via shared mutation",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, sync_res = _run_json(
+        ["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"],
+        capsys=capsys,
+    )
+    assert code == 1
+    assert sync_res["error"] == "verify_failed"
+    assert sync_res["failed_briefs"] == [p2["brief_id"]]
+    assert (Path(p1["brief_dir"]) / "DONE").is_file()
+    assert not (Path(p2["brief_dir"]) / "DONE").exists()
+    res2 = json.loads((Path(p2["brief_dir"]) / "RESULT.json").read_text(encoding="utf-8"))
+    assert res2["status"] == "VERIFY_FAILED"
+
+
+def test_pack_parent_dir_missing_repo_path_rejected_when_syncing(
+    tmp_path: Path, monkeypatch, capsys
+):
+    _, clones = _init_bare_and_clones(tmp_path, ("repo",))
+    repo = clones["repo"]
+    monkeypatch.chdir(tmp_path)
+
+    for extra_args in (
+        ["--sync-mode", "rebase-push"],
+        ["--sync-mode", "auto", "--sync"],
+    ):
+        code, err = _run_json(
+            [
+                "brief",
+                "pack",
+                "--slug",
+                "missing-in-repo",
+                "--summary",
+                "父目录传仓内不存在文件",
+                "--path",
+                "repo/missing.txt",
+                "--repo-path",
+                str(repo),
+                "--host",
+                "host-a",
+                *extra_args,
+            ],
+            capsys=capsys,
+        )
+        assert code == 2
+        assert err["error"] == "unsynced_repo_path"
