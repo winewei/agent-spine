@@ -2071,14 +2071,9 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
 
     # 强制前置同步：读 meta.json 前先 fetch + pull --rebase --autostash
     if eff.sync_mode == "rebase-push" or (
-        eff.sync_mode == "auto" and eff.repo_path is not None and force_sync
-    ):
-        _pre_sync_rebase_push(eff, force=True)
-        did_pre_sync = True
-    elif (
         eff.sync_mode == "auto"
         and eff.repo_path is not None
-        and _brief_has_missing_local_sha(args.brief, eff)
+        and (force_sync or _brief_has_missing_local_sha(args.brief, eff))
     ):
         _pre_sync_rebase_push(eff, force=True)
         did_pre_sync = True
@@ -2541,7 +2536,9 @@ def _inspect(args: argparse.Namespace) -> dict | str:
     force_sync = bool(getattr(args, "sync", False))
     did_pre_sync = False
     if eff.sync_mode == "rebase-push" or (
-        eff.sync_mode == "auto" and eff.repo_path is not None and force_sync
+        eff.sync_mode == "auto"
+        and eff.repo_path is not None
+        and (force_sync or _brief_has_missing_local_sha(args.brief, eff))
     ):
         _pre_sync_rebase_push(eff, force=True)
         did_pre_sync = True

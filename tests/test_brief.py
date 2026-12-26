@@ -4689,3 +4689,101 @@ def test_outside_cwd_relative_side_branch_sha_rejected_when_syncing(
     )
     assert code == 2
     assert err_rec["error"] == "unsynced_repo_path"
+
+
+def test_auto_inspect_missing_local_sha_pulls_updated_done(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a = clones["host-a"]
+    repo_b = clones["host-b"]
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # host-a packs and records initial DONE (synced via --sync)
+    code, pack_a = _run_json(
+        [
+            "brief",
+            "pack",
+            "--slug",
+            "sha-refresh",
+            "--summary",
+            "测试 inspect 缺 @SHA 自动拉取",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+            "--sync",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, rec_old = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_a["pointer"],
+            "--status",
+            "DONE",
+            "--summary",
+            "old cached summary",
+            "--repo-path",
+            str(repo_a),
+            "--host",
+            "host-a",
+            "--sync-mode",
+            "auto",
+            "--sync",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_old["synced"] is True
+
+    # host-b updates DONE with a newer summary (meta.host != host-b -> auto-pushes)
+    code, rec_new = _run_json(
+        [
+            "brief",
+            "record",
+            "--brief",
+            pack_a["brief_id"],
+            "--status",
+            "DONE",
+            "--summary",
+            "updated remote summary",
+            "--repo-path",
+            str(repo_b),
+            "--host",
+            "host-b",
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert rec_new["synced"] is True
+    assert rec_new["sync_commit"] != rec_old["sync_commit"]
+
+    # host-a has old DONE cached locally; inspect --brief <rel>@<new_sha> WITHOUT --sync must auto-pull
+    monkeypatch.setenv("NPC_BRIEF_HOST", "host-a")
+    code, insp_new = _run_json(
+        [
+            "brief",
+            "inspect",
+            "--brief",
+            rec_new["pointer"],
+            "--repo-path",
+            str(repo_a),
+            "--sync-mode",
+            "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert insp_new["status"] == "DONE"
+    assert insp_new["done"] is True
+    assert insp_new["summary"] == "updated remote summary"
