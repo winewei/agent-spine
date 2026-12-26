@@ -75,7 +75,7 @@ npc brief pack --project <proj> --node <node_id> --slug <slug> \
 
 每个子代理完成后，主会话运行 `npc goal status --project <proj>`：
 - 若返回 `goal_stale: true`，说明执行期间目标已升版，先复核结果是否仍适用。
-- 若返回 `next_action: decide`，根据新事实调用 `npc goal decide --project <proj> --signal-id <id> --accept --dag-patch '<JSON>'` 动态调整后续节点，或 `--dismiss --reason "<原因>"`。
+- 若返回 `next_action: decide`，根据新事实调用 `npc goal decide --project <proj> --signal-id <id> --accept --dag-patch '{"invalidate":["旧节点"],"add_nodes":[{"id":"新节点","kind":"execute","title":"..."}]}'` 动态调整后续节点，或 `--dismiss --reason "<原因>"`。
 - 确认无偏离后继续派发下一个 `ready` 节点。
 
 ## 三、不同宿主的子代理启动对照

@@ -374,9 +374,14 @@ def cli_show(args: argparse.Namespace) -> None:
 
 
 def cli_install(args: argparse.Namespace) -> None:
+    raw_names = [
+        *(getattr(args, "positional_names", None) or []),
+        *(getattr(args, "names", None) or []),
+    ]
+    merged_names = list(dict.fromkeys(raw_names)) or None
     try:
         result = install(
-            args.names or None,
+            merged_names,
             host=args.host,
             dest=Path(args.dest).expanduser() if args.dest else None,
         )

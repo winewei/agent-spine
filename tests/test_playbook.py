@@ -374,3 +374,30 @@ def test_install_explicit_host_updates_through_symlink(tmp_path: Path):
     assert res["ok"] is True
     assert link.is_symlink()
     assert ext.read_text(encoding="utf-8") == playbook.read_text(playbook.get("spine-goal"))
+
+
+def test_cli_install_accepts_positional_name_and_merges_with_flag(tmp_path: Path, monkeypatch, capsys):
+    from npc import cli as _cli
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    # 位置参数形式：npc playbook install spine-goal --host auto
+    _cli.main(["playbook", "install", "spine-goal", "--host", "auto"])
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert out1["ok"] is True
+    assert out1["host"] == "auto"
+    assert out1["detected_hosts"] == ["agents", "claude"]
+    assert {i["name"] for i in out1["installed"]} == {"spine-goal"}
+    assert (fake_home / ".agents" / "skills" / "spine-goal" / "SKILL.md").is_file()
+    assert (fake_home / ".claude" / "skills" / "spine-goal" / "SKILL.md").is_file()
+
+    # 位置参数与 --name 合用且自动去重保序
+    _cli.main([
+        "playbook", "install", "spine-goal", "--name", "spine-goal",
+        "--name", "spine-analyze", "--host", "agents",
+    ])
+    out2 = json.loads(capsys.readouterr().out.strip())
+    assert out2["ok"] is True
+    assert [i["name"] for i in out2["installed"]] == ["spine-goal", "spine-analyze"]

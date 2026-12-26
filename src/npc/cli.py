@@ -1301,12 +1301,21 @@ exit code:
         formatter_class=_EPILOG_FMT,
         epilog="""\
 --host 预置目标：
-  claude  command → ~/.claude/commands/；skill → ~/.claude/skills/<name>/SKILL.md；
-          agent → ~/.claude/agents/
-  codex   command/skill → ~/.codex/prompts/；agent 无对应机制（记入 skipped）
+  claude   command → ~/.claude/commands/；skill → ~/.claude/skills/<name>/SKILL.md；
+           agent → ~/.claude/agents/
+  codex    spine-run 与 spine-goal → ~/.codex/skills/<name>/SKILL.md；
+           其它旧入口 → ~/.codex/prompts/；agent 跳过并记入 skipped
+  agents   → ~/.agents/skills/<name>/SKILL.md
+  gemini   （别名 t3 / antigravity）→ ~/.gemini/config/skills/<name>/SKILL.md
+  cursor   → ~/.cursor/skills/<name>/SKILL.md
+  pi       → ~/.pi/agent/skills/<name>/SKILL.md
+  opencode → ~/.config/opencode/skills/<name>/SKILL.md
+  orca     → ~/.orca/skills/<name>/SKILL.md
+  auto     始终安装到 ~/.agents/skills/，并仅同步家目录下已存在的宿主配置目录
 --dest DIR：全部平铺为 DIR/<name>.md（其它任意宿主自行挂载）
 
-幂等：已存在的目标文件被覆盖（以 npc 包内版本为准；升级 npc 后重跑同步）。
+幂等：已存在的目标文件被覆盖（以 npc 包内版本为准；升级 npc 后重跑同步；
+指向同源物理文件的符号链接会直接复用，不破坏链接）。
 
 stdout:
   {"ok": true, "host"|"dest": "...",
@@ -1316,8 +1325,14 @@ stdout:
 exit code:
   0  成功
   2  用法错（--host/--dest 二选一、未知 host/playbook 名）
-  3  写盘失败
+  3  写入失败
 """,
+    )
+    p_pb_install.add_argument(
+        "positional_names",
+        nargs="*",
+        metavar="NAME",
+        help="只装指定 playbook（可传一个或多个位置参数，也可与 --name 合用）",
     )
     p_pb_install.add_argument(
         "--host",
