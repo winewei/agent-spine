@@ -41,12 +41,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+HOST_T3 = "t3"
+HOST_ORCA = "orca"
 HOST_CLAUDE = "claude"
 HOST_CODEX = "codex"
+HOST_PI = "pi"
+HOST_CURSOR = "cursor"
+HOST_ANTIGRAVITY = "antigravity"
+HOST_OPENCODE = "opencode"
 HOST_GENERIC = "generic"
 
-# Claude Code 在其 Bash 工具子进程注入的环境变量
-_CLAUDE_ENV_MARKER = "CLAUDECODE"
+# 按优先级自动识别宿主：t3 必须排在最前，避免被底层 provider 环境变量抢占
+ENV_DETECTION_ORDER: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (HOST_T3, ("T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_NODE", "T3_ACP_MCP_CALL")),
+    (HOST_ORCA, ("ORCA_SESSION_ID", "ORCA_WORKSPACE", "ORCA_AGENT", "ORCA_MCP_URL")),
+    (HOST_CLAUDE, ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
+    (HOST_CODEX, ("CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_MANAGED_BY_NPM", "CODEX_CI")),
+    (HOST_PI, ("PI_CODING_AGENT_DIR", "PI_AGENT", "PI_SESSION_ID")),
+    (HOST_CURSOR, ("CURSOR_AGENT", "CURSOR_TRACE_ID")),
+    (HOST_ANTIGRAVITY, ("ANTIGRAVITY_AGENT", "GEMINI_CLI")),
+    (HOST_OPENCODE, ("OPENCODE", "OPENCODE_DIR")),
+)
+
 # Claude Code 配置目录重定向（session 目录随之迁移）
 _CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
 
@@ -148,9 +164,65 @@ def resolve_host(
     e = env if env is not None else dict(os.environ)
     if name:
         return _builtin(name, "config", session_dir, e)
-    if e.get(_CLAUDE_ENV_MARKER):
-        return _builtin(HOST_CLAUDE, "env", session_dir, e)
+    for host_name, markers in ENV_DETECTION_ORDER:
+        if any((e.get(marker) or "").strip() for marker in markers):
+            return _builtin(host_name, "env", session_dir, e)
     return _builtin(HOST_GENERIC, "default", session_dir, e)
+
+
+def dispatch_hint_for_host(host_name: str, role: str = "implement") -> str:
+    """按宿主类型和任务角色返回简洁的子代理启动方式提示（纯函数）。"""
+    key = (host_name or "").strip().lower()
+    is_review = (role or "").strip().lower() == "review"
+    if key == HOST_T3:
+        if is_review:
+            return (
+                '调用 delegate_task(isolation="worktree", role="review", '
+                "target=<不同模型系列的审查模型>, task=<spawn_message>)，"
+                "不要省略 target，也不要让同一模型自审。"
+            )
+        return (
+            '调用 delegate_task(isolation="worktree", target=<低成本执行模型>, '
+            "task=<spawn_message>)，不要省略 target；独立审查时改换不同模型系列。"
+        )
+    if key == HOST_ORCA:
+        return (
+            "调用 Orca 原生子任务或 worktree 任务接口，"
+            "把 spawn_message 作为子任务初始指令传入（隔离工作区与模型由 Orca 管理）。"
+        )
+    if key == HOST_CLAUDE:
+        if is_review:
+            return (
+                '调用 Agent(isolation="worktree", prompt=<spawn_message>)，'
+                "审查任务保持只读并省略 model 参数以保留完整上下文。"
+            )
+        return (
+            '调用 Agent(isolation="worktree", prompt=<spawn_message>)，'
+            "省略 model 参数以保留完整上下文。"
+        )
+    if key == HOST_CODEX:
+        return (
+            "调用 spawn_agent 并传入 spawn_message 等待完成，"
+            "或在独立 git worktree 中启动后台 CLI 子进程读取 BRIEF.md。"
+        )
+    if key == HOST_PI:
+        return (
+            "若已加载 Pi subagent 扩展则传入 spawn_message；"
+            "否则在独立 git worktree 中用后台 CLI 子进程读取 BRIEF.md 执行。"
+        )
+    if key == HOST_CURSOR:
+        return (
+            "调用 Cursor 子代理任务工具传入 spawn_message；"
+            "若无该工具，则在独立 git worktree 中用 CLI 子进程读取 BRIEF.md 执行。"
+        )
+    if key == HOST_ANTIGRAVITY:
+        return "调用 invoke_subagent，把 spawn_message 填入 Prompt 参数。"
+    if key == HOST_OPENCODE:
+        return "调用 OpenCode subagent 或 task 工具传入 spawn_message。"
+    return (
+        "把 spawn_message 交给当前宿主工具的子代理能力，"
+        "或直接在独立 git worktree 中用无界面 CLI 读取 BRIEF.md 执行。"
+    )
 
 
 def resolve_host_from_config(cfg, *, env: dict[str, str] | None = None) -> ResolvedHost:

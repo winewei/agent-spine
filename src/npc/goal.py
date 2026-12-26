@@ -217,16 +217,24 @@ class VikingStore:
                     self.delete_file(ef)
 
 
-def _open_store(args: argparse.Namespace) -> tuple[str, LocalStore | VikingStore]:
-    project = args.project
+def open_store(
+    project: str,
+    *,
+    local_dir: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout_ms: int = 5000,
+    config_path: str | None = None,
+) -> tuple[str, LocalStore | VikingStore]:
+    """打开项目目标存储（优先本地目录，否则按配置与环境变量连接远程 OpenViking）。"""
     if not PROJECT_RE.fullmatch(project or ""):
         raise GoalError("invalid_project", f"项目名不合法：{project!r}", 2)
-    local_dir = args.local_dir if args.local_dir is not None else os.environ.get(LOCAL_DIR_ENV)
-    if local_dir:
-        return project, LocalStore(Path(local_dir).expanduser(), project)
+    resolved_local = local_dir if local_dir is not None else os.environ.get(LOCAL_DIR_ENV)
+    if resolved_local:
+        return project, LocalStore(Path(resolved_local).expanduser(), project)
     try:
-        if args.config:
-            exp_cfg = _config.load_config(Path.cwd(), override_path=Path(args.config)).experience
+        if config_path:
+            exp_cfg = _config.load_config(Path.cwd(), override_path=Path(config_path)).experience
         else:
             try:
                 exp_cfg = _config.load_config(_paths.detect_repo_root()).experience
@@ -235,11 +243,32 @@ def _open_store(args: argparse.Namespace) -> tuple[str, LocalStore | VikingStore
     except _config.ConfigError as e:
         raise GoalError("config_error", str(e), 2) from e
     env = experience.parse_env_file(experience.expand_path(exp_cfg.env_file))
-    base_url = args.base_url or os.environ.get(experience.BASE_URL_ENV) or exp_cfg.base_url or env.get(experience.BASE_URL_ENV) or experience.DEFAULT_BASE_URL
-    api_key = args.api_key if args.api_key is not None else (
-        os.environ.get(exp_cfg.api_key_env) or os.environ.get("OPENVIKING_API_KEY") or env.get(exp_cfg.api_key_env) or env.get("OPENVIKING_API_KEY") or ""
+    resolved_url = (
+        base_url
+        or os.environ.get(experience.BASE_URL_ENV)
+        or exp_cfg.base_url
+        or env.get(experience.BASE_URL_ENV)
+        or experience.DEFAULT_BASE_URL
     )
-    return project, VikingStore(experience.Client(base_url, api_key, args.timeout_ms), project)
+    resolved_key = api_key if api_key is not None else (
+        os.environ.get(exp_cfg.api_key_env)
+        or os.environ.get("OPENVIKING_API_KEY")
+        or env.get(exp_cfg.api_key_env)
+        or env.get("OPENVIKING_API_KEY")
+        or ""
+    )
+    return project, VikingStore(experience.Client(resolved_url, resolved_key, timeout_ms), project)
+
+
+def _open_store(args: argparse.Namespace) -> tuple[str, LocalStore | VikingStore]:
+    return open_store(
+        args.project,
+        local_dir=args.local_dir,
+        base_url=args.base_url,
+        api_key=args.api_key,
+        timeout_ms=args.timeout_ms,
+        config_path=args.config,
+    )
 
 
 def _load_json(store: LocalStore | VikingStore, filename: str) -> dict | None:
@@ -590,23 +619,194 @@ def cli_steer(a: argparse.Namespace) -> dict:
     return {"ok": True, "project": project, "deduped": False, "signal_id": signal_id, "level": a.level}
 
 
-@_endpoint
-def cli_status(a: argparse.Namespace) -> dict:
-    project, store = _open_store(a)
+def _compute_next_action(nodes: list[dict], unconsumed: list[dict], ready: list[str]) -> str:
+    levels = {s.get("level") for s in unconsumed}
+    if "hard_hold" in levels:
+        return "hold"
+    if "drift_check" in levels:
+        return "decide"
+    if ready:
+        return "advance"
+    if nodes and all(n.get("status") in {"done", "invalidated"} for n in nodes):
+        return "completed"
+    return "idle"
+
+
+def load_goal_context(store: LocalStore | VikingStore, project: str) -> dict:
+    """读取项目当前目标卡、依赖图节点、未处理信号与下一步动作。"""
     goal = _require_goal(store, project)
     nodes = _load_dag_nodes(store)
     consumed = set(goal.get("consumed_signals", []))
     unconsumed = [s for s in _load_signals(store) if s.get("signal_id") not in consumed]
-    ready, levels = compute_ready(nodes), {s.get("level") for s in unconsumed}
-    next_action = (
-        "hold" if "hard_hold" in levels else "decide" if "drift_check" in levels
-        else "advance" if ready else "completed" if nodes and all(n.get("status") in {"done", "invalidated"} for n in nodes) else "idle"
-    )
+    ready = compute_ready(nodes)
+    next_action = _compute_next_action(nodes, unconsumed, ready)
+    return {
+        "goal": goal,
+        "nodes": nodes,
+        "ready": ready,
+        "unconsumed_signals": unconsumed,
+        "next_action": next_action,
+    }
+
+
+def prepare_brief_goal(
+    store: LocalStore | VikingStore,
+    project: str,
+    *,
+    node_id: str | None = None,
+) -> dict:
+    """为 brief pack 做只读预检：读取目标上下文、拦截 hard_hold 并校验节点存在（不修改 dag.json）。"""
+    ctx = load_goal_context(store, project)
+    if ctx["next_action"] == "hold":
+        raise GoalError(
+            "goal_on_hold",
+            f"项目 {project} 当前处于 hard_hold 暂停状态，请先由人工处理后再派发新任务",
+            1,
+        )
+    target: dict | None = None
+    if node_id:
+        target = next((n for n in ctx["nodes"] if n.get("id") == node_id), None)
+        if target is None:
+            raise GoalError("node_not_found", f"节点不存在：{node_id}", 3)
+    return {
+        **ctx,
+        "node": target,
+    }
+
+
+def activate_brief_goal_node(store: LocalStore | VikingStore, project: str, node_id: str) -> dict:
+    """校验节点存在，并在原状态为 pending 时更新为 active（加锁执行）。"""
+    with store.lock("brief-pack"):
+        goal = _require_goal(store, project)
+        nodes = _load_dag_nodes(store)
+        target = next((n for n in nodes if n.get("id") == node_id), None)
+        if target is None:
+            raise GoalError("node_not_found", f"节点不存在：{node_id}", 3)
+        changed = False
+        if target.get("status") == "pending":
+            target["status"] = "active"
+            _write_dag(store, nodes)
+            changed = True
+        return {
+            "goal_rev": goal["goal_rev"],
+            "node": target,
+            "activated": changed,
+        }
+
+
+def mark_node_active(store: LocalStore | VikingStore, project: str, node_id: str) -> dict:
+    """兼容别名：将仍为 pending 的节点更新为 active。"""
+    return activate_brief_goal_node(store, project, node_id)
+
+
+def sync_from_brief_record(
+    store: LocalStore | VikingStore,
+    project: str,
+    *,
+    brief_id: str,
+    status: str,
+    summary: str,
+    node_id: str | None = None,
+    packed_goal_rev: int | None = None,
+    facts: list[str] | None = None,
+) -> dict:
+    """在 brief record 成功后同步目标版本对比、现场事实、节点状态与偏离提醒信号。"""
+    clean_facts = [str(f).strip() for f in (facts or []) if str(f).strip()]
+    with store.lock("brief-record"):
+        goal = _require_goal(store, project)
+        current_rev = goal["goal_rev"]
+        goal_stale = bool(packed_goal_rev is not None and current_rev != packed_goal_rev)
+
+        ts = _io.now_iso()
+        if clean_facts:
+            source_tag = node_id or brief_id
+            store.append_text(
+                MEMORY_FILE,
+                "".join(f"- [{ts}] [{source_tag}] {fact}\n" for fact in clean_facts),
+            )
+
+        updated_node_status: str | None = None
+        node_invalidated = False
+        if node_id:
+            nodes = _load_dag_nodes(store)
+            target = next((n for n in nodes if n.get("id") == node_id), None)
+            if target is not None:
+                if target.get("status") == "invalidated":
+                    # 已被主会话作废的节点不再被迟到的子代理回写覆盖，避免误放行下游依赖
+                    node_invalidated = True
+                    updated_node_status = "invalidated"
+                else:
+                    mapped = (
+                        "done"
+                        if status == "DONE"
+                        else "blocked"
+                        if status in ("BLOCKED", "FAILED", "NEED_HUMAN")
+                        else None
+                    )
+                    if mapped is not None and target.get("status") != mapped:
+                        target["status"] = mapped
+                        _write_dag(store, nodes)
+                    updated_node_status = target.get("status")
+
+        drift_signal_id: str | None = None
+        drift_deduped: bool | None = None
+        if status == "BLOCKED" and clean_facts and not node_invalidated:
+            dedupe_key = f"brief-blocked-{brief_id}"
+            existing = next(
+                (s for s in _load_signals(store) if s.get("dedupe_key") == dedupe_key),
+                None,
+            )
+            if existing is not None:
+                drift_signal_id = existing.get("signal_id")
+                drift_deduped = True
+            else:
+                drift_signal_id = f"sig-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+                drift_deduped = False
+                msg = f"{summary} | 现场事实：{'；'.join(clean_facts)}"
+                entry = {
+                    "signal_id": drift_signal_id,
+                    "level": "drift_check",
+                    "source": "subagent",
+                    "message": msg,
+                    "actor": "subagent",
+                    "broken_assumption": None,
+                    "dag_patch": None,
+                    "dedupe_key": dedupe_key,
+                    "brief_id": brief_id,
+                    "node_id": node_id,
+                    "ts": ts,
+                }
+                store.append_text(
+                    STEERING_FILE,
+                    json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n",
+                )
+
+    out: dict = {
+        "goal_synced": True,
+        "project": project,
+        "node_id": node_id,
+        "packed_goal_rev": packed_goal_rev,
+        "current_goal_rev": current_rev,
+        "goal_stale": goal_stale,
+        "facts_added": len(clean_facts),
+        "node_status": updated_node_status,
+    }
+    if drift_signal_id is not None:
+        out["drift_signal_id"] = drift_signal_id
+        out["drift_signal_deduped"] = drift_deduped
+    return out
+
+
+@_endpoint
+def cli_status(a: argparse.Namespace) -> dict:
+    project, store = _open_store(a)
+    ctx = load_goal_context(store, project)
+    goal = ctx["goal"]
     out = {
         "ok": True, "project": project, "goal_rev": goal["goal_rev"], "stage": goal["stage"],
         "intent": goal["intent"], "redlines": goal.get("redlines", []), "assumptions": goal.get("assumptions", []),
-        "rejected_paths": goal.get("rejected_paths", []), "nodes": nodes, "ready": ready,
-        "unconsumed_signals": unconsumed, "next_action": next_action,
+        "rejected_paths": goal.get("rejected_paths", []), "nodes": ctx["nodes"], "ready": ctx["ready"],
+        "unconsumed_signals": ctx["unconsumed_signals"], "next_action": ctx["next_action"],
     }
     if a.include_memory:
         out["live_memory"] = store.read_text(MEMORY_FILE) or ""

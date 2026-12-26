@@ -92,8 +92,13 @@ def make_args():
 
 @pytest.fixture(autouse=True)
 def pin_host_env(monkeypatch) -> None:
-    """固定宿主探测 env：默认按 claude 宿主跑（既有测试语义），与是否真跑在
-    Claude Code / CI 里无关。generic 宿主行为由专门测试显式 delenv。"""
+    """固定宿主探测 env：先清掉所有真实宿主标记，再默认按 claude 宿主跑
+    （既有测试语义），避免在 T3/Codex/Pi/Orca 内跑 pytest 时被父进程环境变量干扰。"""
+    from npc import hosts as _hosts
+
+    for _host_name, markers in _hosts.ENV_DETECTION_ORDER:
+        for marker in markers:
+            monkeypatch.delenv(marker, raising=False)
     monkeypatch.setenv("CLAUDECODE", "1")
 
 

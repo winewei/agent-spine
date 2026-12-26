@@ -3887,3 +3887,903 @@ def test_brief_sync_empty_unborn_repo_and_subdir(tmp_path: Path, monkeypatch, ca
     code, first_sync = _run_json(["brief", "sync", "--repo-path", str(sub), "--host", "h1"], capsys=capsys)
     assert code == 0 and first_sync["synced"] is True and first_sync["pending_count"] == 1
     assert _git(wt, "rev-parse", "HEAD").stdout.strip() == _git(bare, "rev-parse", "main").stdout.strip()
+
+
+# ============================================================
+# 跨 Harness 探测 + brief <-> goal 动态联动
+# ============================================================
+
+
+def test_brief_pack_detects_harness_and_mode_rules(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+    monkeypatch.setenv("T3_ACP_MCP_ENDPOINT", "http://127.0.0.1:9999")
+    monkeypatch.setenv("CLAUDECODE", "1")
+
+    # 1. t3 环境变量优先于 CLAUDECODE；显式 --mode subagent 无 [DISPATCH] 头且默认生成 BRIEF.md
+    code, out_t3 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "t3-sub", "--summary", "子代理任务",
+            "--mode", "subagent",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_t3["mode"] == "subagent"
+    assert out_t3["detected_host"] == "t3"
+    assert "delegate_task" in out_t3["dispatch_hint"]
+    assert "[DISPATCH]" not in out_t3["spawn_message"]
+    assert out_t3["brief_path"] and Path(out_t3["brief_path"]).is_file()
+    assert "--status BLOCKED --fact" in out_t3["spawn_message"]
+    assert "--status DONE" in out_t3["spawn_message"]
+
+    # 2. --harness 覆盖环境变量
+    code, out_orca = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "orca-sub", "--summary", "显式指定 Orca",
+            "--mode", "subagent", "--harness", "orca",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_orca["detected_host"] == "orca"
+    assert "Orca" in out_orca["dispatch_hint"]
+
+    # 3. 显式 --to 时保持 thread 模式与 [DISPATCH] 兼容
+    code, out_thread = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "thr", "--summary", "跨顶层线程",
+            "--to", "peer-a",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_thread["mode"] == "thread"
+    assert out_thread["spawn_message"].startswith("[DISPATCH]")
+
+    # 4. --node 单独使用无 --project 报错 exit 2
+    code, err = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bad-node", "--summary", "缺 project",
+            "--node", "explore-1",
+        ],
+        capsys=capsys,
+    )
+    assert code == 2
+    assert err["error"] == "invalid_args"
+
+    # 5. subagent 模式在未显式传 --sync / --sync-mode 时，即使配置了 rebase-push 也默认本地写不调用 git
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "config.toml"
+    cfg_file.write_text(
+        f'[brief]\nrepo_path = "{tmp_path / "not-even-a-git-repo"}"\nsync_mode = "rebase-push"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("NPC_BRIEF_SYNC_MODE", raising=False)
+    real_run = subprocess.run
+
+    def _no_git(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            raise AssertionError(f"subagent 默认本地写不应调用 git: {cmd}")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _no_git)
+    code, out_local = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "no-push", "--summary", "免推送",
+            "--mode", "subagent", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert out_local["sync_mode"] == "none"
+    assert out_local["synced"] is False
+
+
+def test_brief_goal_local_lifecycle_hold_stale_and_drift_check(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    goal_root = tmp_path / "goals"
+    log_dir = tmp_path / "log"
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-xyz")
+
+    dag = [
+        {"id": "explore-1", "kind": "explore", "title": "排查索引", "assumes": ["A1"]},
+        {"id": "exec-1", "kind": "execute", "title": "修复脚本", "depends_on": ["explore-1"]},
+    ]
+    code, init_out = _run_json(
+        [
+            "goal", "init", "--local-dir", str(goal_root), "--project", "proj-a",
+            "--intent", "定位并修复慢查询",
+            "--redline", "禁止直接改生产表",
+            "--assumption", "A1:单表索引缺失|若索引正常则停止并上报",
+            "--assumption", "A2:仅影响离线报表|若影响线上接口则停止",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and init_out["goal_rev"] == 1
+
+    # 1. 不存在的 --node 报错并阻断
+    code, err = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "missing-node", "--summary", "测试不存在节点",
+            "--project", "proj-a", "--node", "nope", "--local-goal-dir", str(goal_root),
+        ],
+        capsys=capsys,
+    )
+    assert code == 3 and err["error"] == "node_not_found"
+
+    # 2. 正常 pack --project --node 自动走 subagent、注入目标头块、把节点置 active
+    code, p1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "exp-1", "--summary", "检查慢查询根因",
+            "--project", "proj-a", "--node", "explore-1", "--local-goal-dir", str(goal_root),
+            "--verify", "python3 -c 'import sys; sys.exit(0)'",
+            "--body", "## 执行步骤\n排查索引和参数。\n",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert p1["mode"] == "subagent"
+    assert p1["detected_host"] == "codex"
+    assert "spawn_agent" in p1["dispatch_hint"]
+    assert p1["project"] == "proj-a" and p1["node_id"] == "explore-1" and p1["goal_rev"] == 1
+    assert "[DISPATCH]" not in p1["spawn_message"]
+    brief_md = Path(p1["brief_path"]).read_text(encoding="utf-8")
+    assert brief_md.startswith("## 项目目标与停步条件")
+    assert "定位并修复慢查询" in brief_md
+    assert "禁止直接改生产表" in brief_md
+    assert "[节点关联] `A1`" in brief_md
+    assert "若索引正常则停止并上报" in brief_md
+    assert "`A2`" in brief_md
+    meta = json.loads(Path(p1["meta_json_path"]).read_text(encoding="utf-8"))
+    assert meta["project"] == "proj-a"
+    assert meta["node_id"] == "explore-1"
+    assert meta["packed_goal_rev"] == 1
+    assert meta["mode"] == "subagent"
+    assert meta["detected_host"] == "codex"
+    code, st = _run_json(["goal", "status", "--local-dir", str(goal_root), "--project", "proj-a"], capsys=capsys)
+    assert code == 0 and next(n for n in st["nodes"] if n["id"] == "explore-1")["status"] == "active"
+
+    # 3. 升版目标后，record --status BLOCKED --fact 返回 goal_stale=True、写 live-memory、节点置 blocked、生成幂等 drift_check
+    code, _ = _run_json(
+        [
+            "goal", "update", "--local-dir", str(goal_root), "--project", "proj-a",
+            "--expect-rev", "1", "--stage", "executing",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r1 = _run_json(
+        [
+            "brief", "record", "--brief", p1["brief_path"], "--status", "BLOCKED",
+            "--summary", "单表索引正常，前提不成立",
+            "--fact", "实测单表索引正常，系上游批量参数漏传",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert r1["goal_synced"] is True
+    assert r1["goal_stale"] is True and r1["current_goal_rev"] == 2
+    assert r1["node_status"] == "blocked"
+    assert r1["facts_added"] == 1
+    assert r1["drift_signal_id"] and r1["drift_signal_deduped"] is False
+
+    # 重复 record 同一 brief_id，drift_check 幂等去重
+    code, r1_dup = _run_json(
+        [
+            "brief", "record", "--brief", p1["brief_path"], "--status", "BLOCKED",
+            "--summary", "重复上报", "--fact", "实测单表索引正常，系上游批量参数漏传",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r1_dup["drift_signal_deduped"] is True and r1_dup["drift_signal_id"] == r1["drift_signal_id"]
+
+    code, st2 = _run_json(
+        ["goal", "status", "--local-dir", str(goal_root), "--project", "proj-a", "--include-memory"],
+        capsys=capsys,
+    )
+    assert code == 0 and st2["next_action"] == "decide"
+    assert "实测单表索引正常，系上游批量参数漏传" in st2["live_memory"]
+    sig = st2["unconsumed_signals"][0]
+    assert sig["level"] == "drift_check"
+    assert sig["source"] == "subagent"
+    assert sig["dedupe_key"] == f"brief-blocked-{p1['brief_id']}"
+
+    # 4. hard_hold 期间拒绝 pack
+    code, hold_sig = _run_json(
+        [
+            "goal", "steer", "--local-dir", str(goal_root), "--project", "proj-a",
+            "--level", "hard_hold", "--message", "人工暂停", "--actor", "human",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, hold_err = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "blocked-pack", "--summary", "暂停期间派单",
+            "--project", "proj-a", "--node", "exec-1", "--local-goal-dir", str(goal_root),
+        ],
+        capsys=capsys,
+    )
+    assert code == 1 and hold_err["error"] == "goal_on_hold"
+    assert not any("blocked-pack" in p.name for p in log_dir.rglob("*") if p.is_dir())
+
+    # 解除暂停并驳回 drift_check
+    code, _ = _run_json(
+        [
+            "goal", "update", "--local-dir", str(goal_root), "--project", "proj-a",
+            "--expect-rev", "2", "--actor", "human", "--release-hold",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, _ = _run_json(
+        [
+            "goal", "decide", "--local-dir", str(goal_root), "--project", "proj-a",
+            "--signal-id", sig["signal_id"], "--dismiss", "--reason", "已记录新任务",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 5. verify_cmd 失败时不推进节点状态为 done；通过后推进为 done 且 goal_stale=False
+    code, p_fail = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "exec-verify", "--summary", "校验失败保护",
+            "--project", "proj-a", "--node", "exec-1", "--local-goal-dir", str(goal_root),
+            "--verify", "python3 -c 'import sys; sys.exit(1)'",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, rf = _run_json(
+        ["brief", "record", "--brief", p_fail["brief_path"], "--status", "DONE", "--summary", "假完成", "--fact", "不应写入"],
+        capsys=capsys,
+    )
+    assert code == 1 and rf["error"] == "verify_failed"
+    code, st3 = _run_json(
+        ["goal", "status", "--local-dir", str(goal_root), "--project", "proj-a", "--include-memory"],
+        capsys=capsys,
+    )
+    assert next(n for n in st3["nodes"] if n["id"] == "exec-1")["status"] == "active"
+    assert "不应写入" not in st3["live_memory"]
+
+    code, p_ok = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "exec-ok", "--summary", "真完成",
+            "--project", "proj-a", "--node", "exec-1", "--local-goal-dir", str(goal_root),
+            "--verify", "python3 -c 'import sys; sys.exit(0)'",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, rok = _run_json(
+        ["brief", "record", "--brief", p_ok["brief_path"], "--status", "DONE", "--summary", "已修复", "--fact", "参数已补全"],
+        capsys=capsys,
+    )
+    assert code == 0 and rok["goal_synced"] is True and rok["goal_stale"] is False and rok["node_status"] == "done"
+
+
+def test_brief_goal_http_end_to_end_and_soft_degrade(tmp_path: Path, monkeypatch, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "test_goal_helper", Path(__file__).with_name("test_goal.py")
+    )
+    assert spec and spec.loader
+    tg_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tg_mod)
+    _start_mock_viking = tg_mod._start_mock_viking
+
+    api_key = "brief-goal-key"
+    server, store, mu, thread = _start_mock_viking(api_key)
+    port = server.server_address[1]
+    work = tmp_path / "plain"
+    work.mkdir()
+    log_dir = tmp_path / "log"
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("NPC_GOAL_LOCAL_DIR", raising=False)
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    monkeypatch.setenv("OPENVIKING_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("OPENVIKING_API_KEY", api_key)
+    monkeypatch.setenv("PI_AGENT", "1")
+
+    try:
+        dag = [{"id": "explore-1", "kind": "explore", "title": "排查现状"}]
+        code, _ = _run_json(
+            [
+                "goal", "init", "--project", "http-bg", "--intent", "验证 HTTP 联动",
+                "--dag-json", json.dumps(dag, ensure_ascii=False),
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+
+        code, p1 = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", "h-exp", "--summary", "远程探索",
+                "--project", "http-bg", "--node", "explore-1",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and p1["detected_host"] == "pi" and p1["mode"] == "subagent"
+
+        code, r1 = _run_json(
+            [
+                "brief", "record", "--brief", p1["brief_path"], "--status", "BLOCKED",
+                "--summary", "撞上反证", "--fact", "假设已推翻",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and r1["goal_synced"] is True and r1["node_status"] == "blocked"
+
+        code, st = _run_json(["goal", "status", "--project", "http-bg"], capsys=capsys)
+        assert code == 0 and st["next_action"] == "decide"
+        sig_id = st["unconsumed_signals"][0]["signal_id"]
+
+        patch = {"invalidate": ["explore-1"], "add_nodes": [{"id": "fix-new", "kind": "execute", "title": "新方案"}]}
+        code, _ = _run_json(
+            [
+                "goal", "decide", "--project", "http-bg", "--signal-id", sig_id,
+                "--accept", "--dag-patch", json.dumps(patch, ensure_ascii=False),
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+
+        code, p2 = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", "h-fix", "--summary", "执行新方案",
+                "--project", "http-bg", "--node", "fix-new",
+                "--verify", "python3 -c 'import sys; sys.exit(0)'",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and p2["goal_rev"] == 2
+
+        code, r2 = _run_json(
+            ["brief", "record", "--brief", p2["brief_path"], "--status", "DONE", "--summary", "新方案完成"],
+            capsys=capsys,
+        )
+        assert code == 0 and r2["goal_synced"] is True and r2["node_status"] == "done" and r2["goal_stale"] is False
+
+        # 再打一个包，然后停掉 mock OpenViking，验证 record 软降级仍返回 ok=True
+        code, p3 = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", "h-offline", "--summary", "离线降级验证",
+                "--project", "http-bg", "--node", "fix-new",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    code, r_deg = _run_json(
+        [
+            "brief", "record", "--brief", p3["brief_path"], "--status", "DONE",
+            "--summary", "远端挂了也能交", "--fact", "离线保留现场事实",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r_deg["ok"] is True
+    assert r_deg["goal_synced"] is False
+    assert r_deg.get("goal_sync_warning")
+    assert r_deg["facts"] == ["离线保留现场事实"]
+    deg_result_json = json.loads(Path(r_deg["result_json_path"]).read_text(encoding="utf-8"))
+    assert deg_result_json["facts"] == ["离线保留现场事实"]
+
+
+def test_verify_cwd_uses_linked_worktree_for_subagent_and_thread(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "main-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "u@test.local")
+    _git(repo, "config", "user.name", "U")
+    (repo / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-m", "init")
+
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-b", "feat/wt-check", str(wt))
+    (wt / "check.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+
+    log_dir = tmp_path / "log"
+    for mode in ("subagent", "thread"):
+        monkeypatch.chdir(repo)
+        code, packed = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", f"wt-{mode}", "--summary", "worktree 校验",
+                "--mode", mode, "--verify", "python3 check.py",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+
+        # 在 linked worktree 中执行 record：必须校验 worktree 里返回 1 的 check.py 而非主仓里的 0
+        target_brief = packed["brief_path"] or packed["brief_id"]
+        monkeypatch.chdir(wt)
+        (wt / "check.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        code, fail_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "未修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 1 and fail_rec["error"] == "verify_failed"
+
+        # 修好 worktree 内 check.py 返回 0 后再 record 才能通过
+        (wt / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        code, ok_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "已修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and ok_rec["status"] == "DONE" and ok_rec["verify_rc"] == 0
+
+
+def test_verify_cwd_maps_subdir_into_linked_worktree(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "main-repo"
+    pkg = repo / "pkg"
+    pkg.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "u@test.local")
+    _git(repo, "config", "user.name", "U")
+    (pkg / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo, "add", "pkg/check.py")
+    _git(repo, "commit", "-m", "init subdir")
+
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-b", "feat/wt-subdir", str(wt))
+    wt_pkg = wt / "pkg"
+    log_dir = tmp_path / "log"
+
+    for mode in ("subagent", "thread"):
+        monkeypatch.chdir(pkg)
+        code, packed = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", f"wt-sub-{mode}", "--summary", "子目录 worktree 映射",
+                "--mode", mode, "--verify", "python3 check.py",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+        target_brief = packed["brief_path"] or packed["brief_id"]
+
+        # 在 linked worktree 根目录执行 record：必须映射至 wt/pkg 而非 repo/pkg 或 wt 根
+        monkeypatch.chdir(wt)
+        (wt_pkg / "check.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        code, fail_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "未修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 1 and fail_rec["error"] == "verify_failed" and fail_rec["verify_rc"] == 1
+
+        (wt_pkg / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        code, ok_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "已修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and ok_rec["status"] == "DONE" and ok_rec["verify_rc"] == 0
+
+
+def test_subagent_record_inherits_sync_mode_none_under_rebase_push_config(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    tasks_repo = clones["host-a"]
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'[brief]\nrepo_path = "{tasks_repo}"\nhost = "host-a"\nsync_mode = "rebase-push"\n',
+        encoding="utf-8",
+    )
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("NPC_BRIEF_SYNC_MODE", raising=False)
+
+    real_run = subprocess.run
+
+    def _forbid_net_git(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            sub = set(cmd[1:])
+            assert not (sub & {"fetch", "pull", "push", "ls-remote"}), f"subagent 不应触发远端 git: {cmd}"
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_net_git)
+
+    code, pack_out = _run_json(
+        [
+            "brief", "pack", "--slug", "sub-no-push", "--summary", "subagent 免推",
+            "--mode", "subagent", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and pack_out["sync_mode"] == "none" and pack_out["synced"] is False
+
+    # 用 BRIEF.md 路径 record：必须继承 meta.json 的 sync_mode=none，不触发远端 fetch/pull/push
+    code, rec_by_path = _run_json(
+        [
+            "brief", "record", "--brief", pack_out["brief_path"],
+            "--status", "DONE", "--summary", "本地完成", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec_by_path["sync_mode"] == "none" and rec_by_path["synced"] is False
+
+    # 用裸 brief_id record：同样继承 sync_mode=none
+    code, rec_by_id = _run_json(
+        [
+            "brief", "record", "--brief", pack_out["brief_id"],
+            "--status", "DONE", "--summary", "本地再次记录", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec_by_id["sync_mode"] == "none" and rec_by_id["synced"] is False
+
+
+def test_verify_cmd_rejects_bare_shell_operators(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+
+    # true && false 原先在 shell=False 下会被 /usr/bin/true 忽略参数误判 rc=0，必须拦截
+    code, p1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bare-and", "--summary", "裸连接符拦截",
+            "--verify", "true && false",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "record", "--brief", p1["brief_id"],
+            "--status", "DONE", "--summary", "尝试假通过",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1 and r1["error"] == "verify_failed" and r1["verify_rc"] == 2
+    assert "sh -c" in Path(r1["verify_log"]).read_text(encoding="utf-8")
+
+    # 显式 sh -c 'true && false' 正常执行并返回 false 的退出码 1
+    code, p2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "sh-c-and", "--summary", "显式 sh -c",
+            "--verify", "sh -c 'true && false'",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "record", "--brief", p2["brief_id"],
+            "--status", "DONE", "--summary", "显式执行失败",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1 and r2["error"] == "verify_failed" and r2["verify_rc"] == 1
+
+    # 引号内的 && 字符串（如 python3 -c）不误拦
+    code, p3 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "quoted-and", "--summary", "引号内不误拦",
+            "--verify", "python3 -c 'print(\"a && b\")'",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r3 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "record", "--brief", p3["brief_id"],
+            "--status", "DONE", "--summary", "正常通过",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r3["verify_rc"] == 0
+
+
+def test_late_brief_record_does_not_overwrite_invalidated_node(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    goal_root = tmp_path / "goals"
+    log_dir = tmp_path / "log"
+
+    dag = [
+        {"id": "old-step", "kind": "execute", "title": "旧步骤"},
+        {"id": "old-down", "kind": "execute", "title": "旧下游", "depends_on": ["old-step"]},
+    ]
+    code, _ = _run_json(
+        [
+            "goal", "init", "--local-dir", str(goal_root), "--project", "inv-proj",
+            "--intent", "防止迟到回写覆盖作废节点",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, p1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "late-done", "--summary", "旧步骤任务",
+            "--project", "inv-proj", "--node", "old-step", "--local-goal-dir", str(goal_root),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, p2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "late-blk", "--summary", "另一旧步骤任务",
+            "--project", "inv-proj", "--node", "old-step", "--local-goal-dir", str(goal_root),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 主会话作废 old-step
+    code, _ = _run_json(
+        [
+            "goal", "dag", "--local-dir", str(goal_root), "--project", "inv-proj",
+            "--invalidate", "old-step",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 迟到的 DONE 不得把 invalidated 改回 done，old-down 绝不能进入 ready
+    code, r_done = _run_json(
+        [
+            "brief", "record", "--brief", p1["brief_path"], "--status", "DONE",
+            "--summary", "迟到完成", "--fact", "旧路径记录事实",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r_done["goal_synced"] is True and r_done["node_status"] == "invalidated"
+
+    # 迟到的 BLOCKED + --fact 不得覆盖 invalidated，也不得产生过期 drift_check
+    code, r_blk = _run_json(
+        [
+            "brief", "record", "--brief", p2["brief_path"], "--status", "BLOCKED",
+            "--summary", "迟到阻塞", "--fact", "过期反证",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r_blk["goal_synced"] is True and r_blk["node_status"] == "invalidated"
+    assert "drift_signal_id" not in r_blk
+
+    code, st = _run_json(
+        ["goal", "status", "--local-dir", str(goal_root), "--project", "inv-proj", "--include-memory"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert next(n for n in st["nodes"] if n["id"] == "old-step")["status"] == "invalidated"
+    assert "old-down" not in st["ready"]
+    assert st["unconsumed_signals"] == []
+    assert "旧路径记录事实" in st["live_memory"]
+    assert "过期反证" in st["live_memory"]
+
+
+def test_brief_pack_failure_leaves_goal_node_pending(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    goal_root = tmp_path / "goals"
+    log_dir = tmp_path / "log"
+
+    dag = [{"id": "step-1", "kind": "execute", "title": "待执行节点"}]
+    code, _ = _run_json(
+        [
+            "goal", "init", "--local-dir", str(goal_root), "--project", "pend-proj",
+            "--intent", "pack 失败不得激活节点",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    # 1. 不存在的 --mesh-file 导致 pack 在预检后失败
+    code, err1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bad-mesh", "--summary", "失败打包",
+            "--project", "pend-proj", "--node", "step-1", "--local-goal-dir", str(goal_root),
+            "--to", "foo", "--mesh-file", str(tmp_path / "nonexistent" / "mesh.json"),
+        ],
+        capsys=capsys,
+    )
+    assert code == 2 and err1["error"] == "invalid_mesh_file"
+
+    # 2. 不存在的 --body-file 导致 pack 失败
+    code, err2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bad-body", "--summary", "缺正文文件",
+            "--project", "pend-proj", "--node", "step-1", "--local-goal-dir", str(goal_root),
+            "--body-file", str(tmp_path / "missing-body.md"),
+        ],
+        capsys=capsys,
+    )
+    assert code == 3 and err2["error"] == "body_file_not_found"
+
+    code, st = _run_json(
+        ["goal", "status", "--local-dir", str(goal_root), "--project", "pend-proj"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert next(n for n in st["nodes"] if n["id"] == "step-1")["status"] == "pending"
+    assert st["ready"] == ["step-1"]
+
+
+def test_brief_pack_persists_non_secret_goal_config_for_record(tmp_path: Path, monkeypatch, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "test_goal_helper_cfg", Path(__file__).with_name("test_goal.py")
+    )
+    assert spec and spec.loader
+    tg_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tg_mod)
+    _start_mock_viking = tg_mod._start_mock_viking
+
+    api_key = "secret-key-not-in-meta"
+    server_a, store_a, mu_a, thread_a = _start_mock_viking(api_key)
+    port_a = server_a.server_address[1]
+    env_file = tmp_path / "ov.env"
+    env_file.write_text(f"OPENVIKING_API_KEY={api_key}\n", encoding="utf-8")
+    custom_cfg = tmp_path / "custom.toml"
+    custom_cfg.write_text(
+        f'[experience]\nbase_url = "http://127.0.0.1:{port_a}"\nenv_file = "{env_file}"\n',
+        encoding="utf-8",
+    )
+    work = tmp_path / "plain"
+    work.mkdir()
+    log_dir = tmp_path / "log"
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("NPC_GOAL_LOCAL_DIR", raising=False)
+    monkeypatch.delenv("OPENVIKING_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENVIKING_API_KEY", raising=False)
+
+    try:
+        dag = [{"id": "n-cfg", "kind": "execute", "title": "配置复用节点"}]
+        code, _ = _run_json(
+            [
+                "goal", "init", "--project", "cfg-proj", "--intent", "验证配置复用",
+                "--config", str(custom_cfg), "--base-url", f"http://127.0.0.1:{port_a}",
+                "--api-key", api_key, "--dag-json", json.dumps(dag, ensure_ascii=False),
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+
+        code, packed = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", "cfg-reuse", "--summary", "带 config 打包",
+                "--project", "cfg-proj", "--node", "n-cfg", "--config", str(custom_cfg),
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+        meta_text = Path(packed["meta_json_path"]).read_text(encoding="utf-8")
+        assert api_key not in meta_text
+        meta = json.loads(meta_text)
+        assert meta["goal_config_path"] == str(custom_cfg.resolve())
+        assert meta["goal_base_url"] == f"http://127.0.0.1:{port_a}"
+
+        # record 不传 --config，且环境变量指向不可达端口与错误密钥，仍须复用 meta 中的非敏感配置成功回写服务 A
+        code, rec = _run_json(
+            [
+                "brief", "record", "--brief", packed["brief_path"],
+                "--status", "DONE", "--summary", "自动命中服务 A",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and rec["goal_synced"] is True and rec["node_status"] == "done"
+
+        code, st = _run_json(
+            [
+                "goal", "status", "--project", "cfg-proj",
+                "--base-url", f"http://127.0.0.1:{port_a}", "--api-key", api_key,
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and next(n for n in st["nodes"] if n["id"] == "n-cfg")["status"] == "done"
+    finally:
+        server_a.shutdown()
+        server_a.server_close()
+        thread_a.join(timeout=2)
+
+
+def test_brief_pack_persists_resolved_relative_local_goal_dir_env(tmp_path: Path, monkeypatch, capsys):
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    log_dir = tmp_path / "log"
+    monkeypatch.setenv("NPC_GOAL_LOCAL_DIR", "./goals")
+    monkeypatch.chdir(dir_a)
+
+    dag = [{"id": "step-rel", "kind": "execute", "title": "相对路径目标"}]
+    code, _ = _run_json(
+        [
+            "goal", "init", "--project", "rel-proj", "--intent", "验证相对目录持久化",
+            "--dag-json", json.dumps(dag, ensure_ascii=False),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+
+    code, packed = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "rel-env", "--summary", "相对目录打包",
+            "--project", "rel-proj", "--node", "step-rel",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    meta = json.loads(Path(packed["meta_json_path"]).read_text(encoding="utf-8"))
+    assert meta["local_goal_dir"] == str((dir_a / "goals").resolve())
+
+    # 切换到全新目录 dir_b（仍保留相对路径环境变量 NPC_GOAL_LOCAL_DIR=./goals），record 必须回写 dir_a/goals/rel-proj
+    monkeypatch.chdir(dir_b)
+    code, rec = _run_json(
+        [
+            "brief", "record", "--brief", packed["brief_path"],
+            "--status", "DONE", "--summary", "跨目录回写完成",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec["goal_synced"] is True and rec["node_status"] == "done"
+    assert not (dir_b / "goals").exists()
+
+    monkeypatch.chdir(dir_a)
+    code, st = _run_json(["goal", "status", "--project", "rel-proj"], capsys=capsys)
+    assert code == 0 and next(n for n in st["nodes"] if n["id"] == "step-rel")["status"] == "done"
+
+

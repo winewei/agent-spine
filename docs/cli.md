@@ -2181,12 +2181,19 @@ v1.7 起仓库不再发布 Claude Code plugin；原 plugin 的 commands / skills
 
 **exit**：`0` 成功；`2` 未知 playbook 名或分节
 
-### `npc playbook install (--host claude|codex | --dest DIR) [--name N ...]`
+### `npc playbook install (--host claude|codex|agents|gemini|t3|antigravity|cursor|pi|opencode|orca|auto | --dest DIR) [--name N ...]`
 
-物化 playbooks 到宿主目录（**写盘副作用**；幂等覆盖，升级 npc 后重跑即同步内容）。
+将 playbooks 安装到宿主目录（幂等覆盖，升级 npc 后重跑即同步内容；若目标指向同源物理文件的符号链接则直接复用链接不覆盖破坏）。
 
 - `--host claude`：command → `~/.claude/commands/<name>.md`；skill → `~/.claude/skills/<name>/SKILL.md`；agent → `~/.claude/agents/<name>.md`
-- `--host codex`：spine-run → `~/.codex/skills/spine-run/SKILL.md`；其它旧入口保留 `~/.codex/prompts/<name>.md`；agent 无对应机制 → 记入 `skipped`
+- `--host codex`：`spine-run` 与 `spine-goal` → `~/.codex/skills/<name>/SKILL.md`；其它旧入口保留 `~/.codex/prompts/<name>.md`；agent 跳过并记入 `skipped`
+- `--host agents`：→ `~/.agents/skills/<name>/SKILL.md`
+- `--host gemini`（别名 `t3` / `antigravity`）：→ `~/.gemini/config/skills/<name>/SKILL.md`
+- `--host cursor`：→ `~/.cursor/skills/<name>/SKILL.md`
+- `--host pi`：→ `~/.pi/agent/skills/<name>/SKILL.md`
+- `--host opencode`：→ `~/.config/opencode/skills/<name>/SKILL.md`
+- `--host orca`：→ `~/.orca/skills/<name>/SKILL.md`
+- `--host auto`：始终安装到 `~/.agents/skills/`，并仅同步家目录下已存在的宿主配置目录（不为未安装的宿主创建新目录）
 - `--dest DIR`：全部平铺为 `DIR/<name>.md`（任意其它宿主自行挂载）
 - `--name` 可多次，只装子集；缺省装全部
 
@@ -2442,14 +2449,19 @@ npc brief pack \
   [--path <file|path@SHA> ...] \
   [--body-file <path> | --stdin | --body "<text>"] \
   [--verify "<cmd>"] [--role implement|review|triage] \
+  [--project <proj>] [--node <node_id>] [--mode auto|subagent|thread] \
+  [--harness <name>] [--local-goal-dir <dir>] \
   [--from <k>] [--to <k>] [--hop 1..3] [--reply-chain "k1,k2"] [--trace <id>] \
   [--repo-path P] [--host H] [--layout L] [--sync-mode M] [--sync] [--remote R] [--branch B] [--mesh-file F] [--timezone TZ] [--config C]
 ```
 
-- 已有文件通过 `--path`（别名 `--ref` / `--shared-ref`）免拷贝直传；仅在传 `--body*` 或配置 `repo_path` 时写出 `BRIEF.md`。
+- 已有文件通过 `--path`（别名 `--ref` / `--shared-ref`）直接引用路径，不复制正文。
+- 传入 `--project` 时会读取远程 OpenViking（或 `--local-goal-dir`）中的项目目标；处于 `hard_hold` 暂停状态时返回 `goal_on_hold`（exit `1`）拒绝打包；把 `goal_rev`、`intent`、`redlines` 与相关假设/停步条件写到 `BRIEF.md` 顶部；传入 `--node` 时校验节点存在，并将 `pending` 节点改为 `active`。
+- `--mode auto`：有 `--to` 时使用 `thread` 格式；无 `--to` 且绑定 `--project` 时使用 `subagent` 格式（未显式传 `--sync` / `--sync-mode` 时默认本地写入，不触发远端 Git 推送，返回无 `[DISPATCH]` 头的自包含中文短指令 `spawn_message`）。
+- 输出新增 `detected_host`（按 `--harness` > `[host].name` > 环境变量 > `generic` 自动识别，优先识别 `t3`）与 `dispatch_hint`；绑定项目时同时输出 `project`、`goal_rev`、`node_id`。
 - 不设硬字节封顶报错：摘要超过 250 字仅附 `"warning": "summary_long_prefer_file"`，`spawn_bytes` 仅供观测。
 - 顶层返回 `"pointer"` 字段：仓内模式为相对路径（有 `sync_commit` 时附 `@<sha>`），本地模式为绝对路径，可直接原样传给 `inspect --brief` / `record --brief`。
-- 经验隔离：`--role review` 物理跳过经验召回（`experience_skipped="review-role-isolated"`）；`--role implement` 在 `[experience].enabled = true` 时旁路软召回。
+- 经验隔离：`--role review` 自动跳过历史经验（`experience_skipped="review-role-isolated"`）；`--role implement` 在 `[experience].enabled = true` 时按需附带历史经验文件。
 - `--sync` 显式要求立即执行 Git `rebase-push` 同步（与 `sync_mode="none"` 或缺 `repo_path` 冲突报错 exit `2`）。
 - 未传 `--from` 时 `brief_id` 主机段默认使用归一化后的 `eff.host`。
 
@@ -2460,10 +2472,13 @@ npc brief record \
   --brief <task_id|BRIEF.md|meta.json|dir|path@SHA> \
   --status DONE|NEED_HUMAN|BLOCKED|FAILED \
   --summary "<约100字结论>" \
+  [--fact "<现场新发现的客观事实>" ...] [--local-goal-dir <dir>] \
   [--path <file> ...] [--result-md <file>] [--files <csv>] [--commit <sha>] [--mr <url>] \
   [--run-verify | --skip-verify-reason "<reason>"] [--verify-timeout 300] \
   [--repo-path P] [--host H] [--sync-mode M] [--sync] [--remote R] [--branch B] [--timezone TZ] [--config C]
 ```
+
+- 当 `meta.json` 关联了 `project` 时，在本地校验通过并写入 `RESULT.json` 后同步目标存储：返回 `goal_stale` 与 `current_goal_rev`；将 `--fact` 追加到 `live-memory.md`；将节点更新为 `done`（`DONE`）或 `blocked`（`BLOCKED`/`FAILED`/`NEED_HUMAN`）；当 `status=BLOCKED` 且带有非空 `--fact` 时，幂等写入一条 `level="drift_check"`、`source="subagent"` 的偏离提醒信号，使下次 `npc goal status` 返回 `next_action="decide"`。远程目标服务暂不可达时保留本地成功结果，并在输出中附带 `goal_sync_warning`。
 
 - `rebase-push` 模式下先 `fetch + pull --rebase --autostash` 再读 `meta.json`；`auto` 模式下仅在跨机任务、本地未命中 / 缺 `@SHA` 或显式 `--sync` 时执行拉取与立即推回。
 - `meta.json` 含 `verify_cmd` 且 `status=DONE`（未给 `--skip-verify-reason`）或显式 `--run-verify` 时真实执行校验命令，失败时拒绝写 `DONE`、保存 `status="VERIFY_FAILED"` 到 `RESULT.json` 并 exit `1`。

@@ -11,6 +11,7 @@ from npc import playbook
 
 
 EXPECTED_NAMES = {
+    "spine-goal",
     "spine-run",
     "spine-analyze",
     "new-plan-changes-v2",
@@ -70,9 +71,9 @@ def test_install_host_codex_skips_agent(tmp_path: Path):
     assert "spine-coder" not in names
     assert result["skipped"] and result["skipped"][0]["name"] == "spine-coder"
     for i in result["installed"]:
-        if i["name"] == "spine-run":
-            assert Path(i["path"]) == tmp_path / ".codex/skills/spine-run/SKILL.md"
-            assert Path(i["path"]).read_text() == playbook.read_text(playbook.get("spine-run"))
+        if i["name"] in ("spine-run", "spine-goal"):
+            assert Path(i["path"]) == tmp_path / ".codex" / "skills" / i["name"] / "SKILL.md"
+            assert Path(i["path"]).read_text() == playbook.read_text(playbook.get(i["name"]))
         else:
             assert Path(i["path"]).parent == tmp_path / ".codex" / "prompts"
 
@@ -94,7 +95,7 @@ def test_install_requires_exactly_one_target(tmp_path: Path):
 
 def test_install_unknown_host_raises(tmp_path: Path):
     with pytest.raises(playbook.PlaybookError):
-        playbook.install(None, host="cursor", dest=None, home=tmp_path)
+        playbook.install(None, host="no-such-host", dest=None, home=tmp_path)
 
 
 def test_cli_list_emits_json(capsys):
@@ -286,3 +287,117 @@ def test_spine_run_follows_monitor_in_line_format():
     assert "npc monitor follow --interval 60 --format line" in core
     assert "npc monitor follow --interval 60\"" not in core
     assert "npc monitor follow --interval 60`" not in core
+
+
+def test_spine_goal_content_and_rules_section():
+    pb = playbook.get("spine-goal")
+    assert pb.kind == "skill"
+    body = playbook.read_text(pb)
+    assert len(body.splitlines()) <= 110
+    assert playbook.sections(pb) == ["rules"]
+    rules = playbook.read_section(pb, "rules")
+    assert len(rules.splitlines()) == 8
+    forbidden = (
+        "落盘", "收口", "闭环", "门禁", "结单", "物化", "信封",
+        "薄指针", "黑板", "分桶", "异构盲审", "赋能", "心智", "O(1)", "生成⊥验证",
+    )
+    for word in forbidden:
+        assert word not in body, f"spine-goal.md 含禁用词 {word!r}"
+        assert word not in rules, f"spine-goal/rules.md 含禁用词 {word!r}"
+
+
+def test_install_all_extended_hosts(tmp_path: Path):
+    cases = [
+        ("agents", tmp_path / ".agents" / "skills" / "spine-goal" / "SKILL.md"),
+        ("gemini", tmp_path / ".gemini" / "config" / "skills" / "spine-goal" / "SKILL.md"),
+        ("t3", tmp_path / ".gemini" / "config" / "skills" / "spine-goal" / "SKILL.md"),
+        ("antigravity", tmp_path / ".gemini" / "config" / "skills" / "spine-goal" / "SKILL.md"),
+        ("cursor", tmp_path / ".cursor" / "skills" / "spine-goal" / "SKILL.md"),
+        ("pi", tmp_path / ".pi" / "agent" / "skills" / "spine-goal" / "SKILL.md"),
+        ("opencode", tmp_path / ".config" / "opencode" / "skills" / "spine-goal" / "SKILL.md"),
+        ("orca", tmp_path / ".orca" / "skills" / "spine-goal" / "SKILL.md"),
+    ]
+    for host, expected in cases:
+        res = playbook.install(["spine-goal"], host=host, dest=None, home=tmp_path)
+        assert res["ok"] is True
+        assert Path(res["installed"][0]["path"]) == expected
+        assert expected.is_file()
+
+
+def test_install_host_auto_detects_existing_roots_and_preserves_symlinks(tmp_path: Path):
+    # 仅预建 claude 与 codex 根目录；不建 pi/cursor/orca/opencode/gemini
+    (tmp_path / ".claude" / "skills").mkdir(parents=True)
+    (tmp_path / ".codex" / "skills" / "spine-goal").mkdir(parents=True)
+
+    # 预先把 ~/.claude/skills/spine-goal 设为指向 ~/.agents/skills/spine-goal 的目录符号链接
+    canonical_dir = tmp_path / ".agents" / "skills" / "spine-goal"
+    canonical_dir.mkdir(parents=True)
+    claude_link_dir = tmp_path / ".claude" / "skills" / "spine-goal"
+    claude_link_dir.symlink_to(canonical_dir)
+
+    # 预先把 ~/.codex/skills/spine-goal/SKILL.md 设为指向同源物理文件的符号链接
+    codex_link_file = tmp_path / ".codex" / "skills" / "spine-goal" / "SKILL.md"
+    codex_link_file.symlink_to(canonical_dir / "SKILL.md")
+
+    res = playbook.install(["spine-goal"], host="auto", dest=None, home=tmp_path)
+    assert res["ok"] is True
+    assert res["host"] == "auto"
+    assert res["detected_hosts"] == ["agents", "claude", "codex"]
+
+    by_host = {item["host"]: item for item in res["installed"]}
+    assert by_host["agents"].get("reused_symlink") is None
+    assert by_host["claude"].get("reused_symlink") is True
+    assert by_host["codex"].get("reused_symlink") is True
+
+    # 符号链接仍保持完好且指向一致内容
+    assert claude_link_dir.is_symlink()
+    assert codex_link_file.is_symlink()
+    expected_text = playbook.read_text(playbook.get("spine-goal"))
+    assert (canonical_dir / "SKILL.md").read_text(encoding="utf-8") == expected_text
+    assert (claude_link_dir / "SKILL.md").read_text(encoding="utf-8") == expected_text
+    assert codex_link_file.read_text(encoding="utf-8") == expected_text
+
+    # 未安装的宿主绝不能凭空创建根目录
+    for missing in (".pi", ".cursor", ".orca", ".gemini", ".config/opencode"):
+        assert not (tmp_path / missing).exists(), f"不应创建未安装宿主目录 {missing}"
+
+
+def test_install_explicit_host_updates_through_symlink(tmp_path: Path):
+    ext = tmp_path / "shared" / "SKILL.md"
+    ext.parent.mkdir(parents=True)
+    ext.write_text("old", encoding="utf-8")
+    link = tmp_path / ".cursor" / "skills" / "spine-goal" / "SKILL.md"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(ext)
+
+    res = playbook.install(["spine-goal"], host="cursor", dest=None, home=tmp_path)
+    assert res["ok"] is True
+    assert link.is_symlink()
+    assert ext.read_text(encoding="utf-8") == playbook.read_text(playbook.get("spine-goal"))
+
+
+def test_cli_install_accepts_positional_name_and_merges_with_flag(tmp_path: Path, monkeypatch, capsys):
+    from npc import cli as _cli
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    # 位置参数形式：npc playbook install spine-goal --host auto
+    _cli.main(["playbook", "install", "spine-goal", "--host", "auto"])
+    out1 = json.loads(capsys.readouterr().out.strip())
+    assert out1["ok"] is True
+    assert out1["host"] == "auto"
+    assert out1["detected_hosts"] == ["agents", "claude"]
+    assert {i["name"] for i in out1["installed"]} == {"spine-goal"}
+    assert (fake_home / ".agents" / "skills" / "spine-goal" / "SKILL.md").is_file()
+    assert (fake_home / ".claude" / "skills" / "spine-goal" / "SKILL.md").is_file()
+
+    # 位置参数与 --name 合用且自动去重保序
+    _cli.main([
+        "playbook", "install", "spine-goal", "--name", "spine-goal",
+        "--name", "spine-analyze", "--host", "agents",
+    ])
+    out2 = json.loads(capsys.readouterr().out.strip())
+    assert out2["ok"] is True
+    assert [i["name"] for i in out2["installed"]] == ["spine-goal", "spine-analyze"]
