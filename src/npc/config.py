@@ -228,7 +228,7 @@ DEFAULT_EXPERIENCE_ROOT_ENV_FILE = "~/.openviking/root.env"
 DEFAULT_BRIEF_LOCAL_LAYOUT = "{task_id}"
 DEFAULT_BRIEF_REPO_LAYOUT = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"
 DEFAULT_BRIEF_TIMEZONE = "local"
-SUPPORTED_BRIEF_SYNC_MODES: tuple[str, ...] = ("none", "rebase-push", "branch-mr")
+SUPPORTED_BRIEF_SYNC_MODES: tuple[str, ...] = ("none", "auto", "rebase-push", "branch-mr")
 SUPPORTED_BRIEF_LAYOUT_PLACEHOLDERS: frozenset[str] = frozenset(
     {"host", "yyyy", "mm", "yyyy_mm", "yyyy_mm_dd", "proj_key", "task_id"}
 )

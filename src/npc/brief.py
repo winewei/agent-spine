@@ -188,6 +188,17 @@ def _arg_opt(args: argparse.Namespace, name: str) -> str | None:
     return s or None
 
 
+def _validate_git_repo_path(repo_path: Path | None, *, sync_mode: str | None = None) -> Path:
+    if repo_path is None:
+        raise BriefError("invalid_sync_config", f"sync_mode={sync_mode!r} 需要配置 repo_path", exit_code=2)
+    if not repo_path.is_dir():
+        raise BriefError("invalid_sync_config", f"repo_path 不存在或不是目录：{repo_path}", exit_code=2)
+    chk = _run_git(repo_path, "rev-parse", "--is-inside-work-tree")
+    if chk.returncode != 0 or chk.stdout.strip() != "true":
+        raise BriefError("invalid_sync_config", f"repo_path 不是有效的 git 工作树：{repo_path}", exit_code=2)
+    return repo_path
+
+
 def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
     """按 CLI > env > config.toml > 开源默认 解析 ``brief`` 生效配置。"""
     proj_root, proj_key = _detect_proj_root_no_git(Path.cwd())
@@ -261,26 +272,14 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
         storage_root = local_briefs_root
         storage_mode = "local"
 
-    if sync_mode != "none":
+    if getattr(args, "sync", False):
+        if sync_mode == "none":
+            raise BriefError("conflicting_args", "--sync 不能与 sync_mode='none' 同时使用", exit_code=2)
         if repo_path is None:
-            raise BriefError(
-                "invalid_sync_config",
-                f"sync_mode={sync_mode!r} 需要配置 repo_path（--repo-path / {ENV_REPO} / [brief].repo_path）",
-                exit_code=2,
-            )
-        if not repo_path.is_dir():
-            raise BriefError(
-                "invalid_sync_config",
-                f"repo_path 不存在或不是目录：{repo_path}",
-                exit_code=2,
-            )
-        chk = _run_git(repo_path, "rev-parse", "--is-inside-work-tree")
-        if chk.returncode != 0 or chk.stdout.strip() != "true":
-            raise BriefError(
-                "invalid_sync_config",
-                f"repo_path 不是有效的 git 工作树：{repo_path}",
-                exit_code=2,
-            )
+            raise BriefError("invalid_sync_config", "--sync 需要配置 repo_path", exit_code=2)
+
+    if sync_mode in ("rebase-push", "branch-mr") or (sync_mode == "auto" and repo_path is not None):
+        _validate_git_repo_path(repo_path, sync_mode=sync_mode)
 
     return EffectiveBriefConfig(
         repo_path=repo_path,
@@ -361,15 +360,14 @@ def _sync_hint(repo: Path, remote: str, branch: str) -> str:
 
 
 def _ensure_on_target_branch(repo: Path, target_branch: str) -> None:
-    """校验当前检出分支严格等于 ``target_branch``，防止旁支误 rebase/推主干。"""
-    proc = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    if proc.returncode != 0:
-        raise BriefError(
-            "git_sync_failed",
-            f"无法读取当前检出分支：{_git_err_detail(proc)}",
-            exit_code=1,
-        )
-    cur = proc.stdout.strip()
+    """校验当前检出分支严格等于 ``target_branch``（兼容空仓 unborn HEAD）。"""
+    proc = _run_git(repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if proc.returncode == 0:
+        cur = proc.stdout.strip()
+    elif _run_git(repo, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0:
+        cur = "HEAD"
+    else:
+        raise BriefError("git_sync_failed", f"无法读取当前检出分支：{_git_err_detail(proc)}", exit_code=1)
     if cur != target_branch:
         raise BriefError(
             "git_sync_failed",
@@ -395,9 +393,9 @@ def _abort_rebase_if_in_progress(repo: Path) -> None:
         _run_git(repo, "rebase", "--abort")
 
 
-def _pre_sync_rebase_push(eff: EffectiveBriefConfig) -> bool:
+def _pre_sync_rebase_push(eff: EffectiveBriefConfig, *, force: bool = False) -> bool:
     """读写前强制同步：``fetch`` + ``pull --rebase --autostash``。返回远端分支是否存在。"""
-    if eff.repo_path is None or eff.sync_mode != "rebase-push":
+    if eff.repo_path is None or (not force and eff.sync_mode != "rebase-push"):
         return False
     _ensure_on_target_branch(eff.repo_path, eff.branch)
     has_remote_branch = _fetch_remote_branch(eff.repo_path, eff.remote, eff.branch)
@@ -516,7 +514,7 @@ def _post_write_rebase_push(
             sha = _short_head(repo)
             return {
                 "synced": True,
-                "sync_mode": "rebase-push",
+                "sync_mode": eff.sync_mode,
                 "sync_commit": sha,
                 "sync_branch": eff.branch,
                 "mr_url": None,
@@ -702,11 +700,28 @@ def _run_in_branch_mr(
 # ============================================================
 
 
-def _build_task_id(slug: str, from_key: str | None, now: datetime) -> str:
+def _build_task_id(slug: str, from_key: str | None, now: datetime, *, host_fallback: str = "local") -> str:
     ts = now.strftime("%Y%m%d-%H%M%S")
-    from_part = _sanitize_token(from_key, fallback="local")
+    from_part = _sanitize_token(from_key, fallback=_sanitize_token(host_fallback, fallback="local"))
     rand4 = secrets.token_hex(2)
     return f"{ts}-{from_part}-{slug}-{rand4}"
+
+
+def _compute_brief_pointer(
+    eff: EffectiveBriefConfig, brief_dir: Path, rel_task_dir: str | None, brief_path: str | None, sync_commit: str | None
+) -> str:
+    entry = BRIEF_FILENAME if brief_path else META_FILENAME
+    if eff.storage_mode == "repo" and rel_task_dir:
+        rel = f"{rel_task_dir.rstrip('/')}/{entry}"
+        return f"{rel}@{sync_commit}" if sync_commit else rel
+    return str(Path(brief_path) if brief_path else (brief_dir / entry))
+
+
+def _brief_has_missing_local_sha(brief_arg: str, eff: EffectiveBriefConfig) -> bool:
+    if eff.repo_path is None:
+        return False
+    _, sha = _strip_brief_sha_suffix((brief_arg or "").strip())
+    return bool(sha) and _run_git(eff.repo_path, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0
 
 
 def _render_brief_dir(
@@ -1406,13 +1421,15 @@ def _validate_synced_repo_paths(
     raw_paths: list[str],
     *,
     brief_dir: Path,
+    enabled: bool | None = None,
 ) -> None:
     """在同步模式下校验位于 ``repo_path`` 内（任务目录外）的 ``--path`` 均已干净提交到当前修订。
 
     避免 ``_build_spawn_message`` / ``_build_callback_message`` 将未跟踪或已修改的仓内文件
     错误标注为 ``rel@<sync_commit>`` 对外发布。
     """
-    if eff.sync_mode == "none" or eff.repo_path is None or not raw_paths:
+    active = eff.sync_mode in ("rebase-push", "branch-mr") if enabled is None else enabled
+    if not active or eff.repo_path is None or not raw_paths:
         return
     repo_root = eff.repo_path.resolve()
     brief_root = brief_dir.resolve()
@@ -1508,11 +1525,14 @@ def _pack(args: argparse.Namespace) -> dict:
             raw_paths.append(f"{p_str}@{sha}" if sha else p_str)
 
     sync_hint = ""
-    if cross_host and eff.sync_mode == "none":
+    if cross_host and (eff.sync_mode == "none" or (eff.sync_mode == "auto" and eff.repo_path is None)):
         raw_paths, sync_hint = _validate_cross_host_shared_paths(raw_paths)
 
-    if eff.sync_mode == "rebase-push":
-        _pre_sync_rebase_push(eff)
+    will_sync_now = eff.sync_mode == "rebase-push" or (
+        eff.sync_mode == "auto" and eff.repo_path is not None and (cross_host or bool(getattr(args, "sync", False)))
+    )
+    if will_sync_now:
+        _pre_sync_rebase_push(eff, force=True)
 
     now = _now_in_timezone(eff.timezone)
     created_at = now.isoformat(timespec="seconds")
@@ -1524,13 +1544,13 @@ def _pack(args: argparse.Namespace) -> dict:
         if x.strip()
     ]
     trace = _arg_opt(args, "trace") or f"{now.strftime('%Y%m%d')}-{to_key or slug}-{slug}"
-    task_id = _build_task_id(slug, from_key, now)
+    task_id = _build_task_id(slug, from_key, now, host_fallback=eff.host)
     brief_dir, rel_task_dir = _render_brief_dir(eff, task_id, now)
 
     planned_sync_branch: str | None = None
     if eff.sync_mode == "branch-mr":
         planned_sync_branch = f"task/{eff.host}/{task_id}"
-    elif eff.sync_mode == "rebase-push":
+    elif eff.sync_mode == "rebase-push" or (eff.sync_mode == "auto" and eff.repo_path is not None):
         planned_sync_branch = eff.branch
 
     exp_injected = 0
@@ -1541,7 +1561,9 @@ def _pack(args: argparse.Namespace) -> dict:
 
     def _write_pack_files() -> None:
         nonlocal exp_injected, exp_skipped, brief_path, brief_sha256, final_paths
-        _validate_synced_repo_paths(eff, raw_paths, brief_dir=brief_dir)
+        _validate_synced_repo_paths(
+            eff, raw_paths, brief_dir=brief_dir, enabled=(will_sync_now or eff.sync_mode == "branch-mr")
+        )
         brief_dir.mkdir(parents=True, exist_ok=True)
         final_paths = list(raw_paths)
 
@@ -1624,7 +1646,7 @@ def _pack(args: argparse.Namespace) -> dict:
         "sync_branch": planned_sync_branch,
         "mr_url": None,
     }
-    if eff.sync_mode == "rebase-push":
+    if will_sync_now:
         _write_pack_files()
         sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "pack")
         if eff.repo_path is not None:
@@ -1643,6 +1665,8 @@ def _pack(args: argparse.Namespace) -> dict:
             sync_hint = _sync_hint(eff.repo_path, eff.remote, planned_sync_branch)
     else:
         _write_pack_files()
+
+    pointer = _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_path, sync_info["sync_commit"])
 
     spawn_message = _build_spawn_message(
         brief_id=task_id,
@@ -1663,6 +1687,7 @@ def _pack(args: argparse.Namespace) -> dict:
     out: dict = {
         "ok": True,
         "brief_id": task_id,
+        "pointer": pointer,
         "slug": slug,
         "trace": trace,
         "role": args.role,
@@ -1721,12 +1746,16 @@ def _normalize_rel_posix(raw: str) -> str | None:
 
 
 def _normalize_synced_repo_path_entries(
-    eff: EffectiveBriefConfig, raw_entries: list[tuple[str, str | None]]
+    eff: EffectiveBriefConfig,
+    raw_entries: list[tuple[str, str | None]],
+    *,
+    sync_active: bool | None = None,
 ) -> tuple[list[str], list[dict[str, str | None]]]:
     """在同步模式下将位于 ``repo_path`` 内的路径转为仓内相对 POSIX 路径，同时保留字面文件名与显式 SHA 区分。"""
+    active = eff.sync_mode in ("rebase-push", "branch-mr") if sync_active is None else sync_active
     repo_root = (
         eff.repo_path.resolve()
-        if eff.sync_mode != "none" and eff.repo_path is not None
+        if active and eff.repo_path is not None
         else None
     )
     flat_out: list[str] = []
@@ -1893,13 +1922,16 @@ def _execute_verify_for_record(
     meta: dict,
     eff: EffectiveBriefConfig,
     timeout: int,
+    *,
+    use_worktree: bool | None = None,
 ) -> tuple[int, str, str | None]:
     """执行 ``record`` 校验：若校验目录位于同步仓内，则在干净临时 worktree（``HEAD``）中执行，
     防止未提交的本地改动参与认证即将发布的修订。返回 ``(rc, log_text, verified_head_sha)``。
     """
     verify_cwd = _resolve_verify_cwd(meta, eff)
+    active = eff.sync_mode in ("rebase-push", "branch-mr") if use_worktree is None else use_worktree
     if (
-        eff.sync_mode != "none"
+        active
         and eff.repo_path is not None
         and verify_cwd.resolve().is_relative_to(eff.repo_path.resolve())
     ):
@@ -1935,24 +1967,35 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         )
 
     eff = _resolve_effective_config(args)
+    force_sync = bool(getattr(args, "sync", False))
+    did_pre_sync = False
 
-    # 强制前置同步：读 meta.json 前先 fetch + pull --rebase --autostash
-    if eff.sync_mode == "rebase-push":
-        _pre_sync_rebase_push(eff)
+    if eff.sync_mode == "rebase-push" or (
+        eff.sync_mode == "auto" and eff.repo_path is not None and (force_sync or _brief_has_missing_local_sha(args.brief, eff))
+    ):
+        _pre_sync_rebase_push(eff, force=True)
+        did_pre_sync = True
 
     branch_mr_hit: tuple[str, str, str, dict] | None = None
     try:
         brief_dir = _resolve_brief_dir(args.brief, eff)
     except BriefError as e:
-        if e.code != "brief_not_found" or eff.sync_mode != "branch-mr":
+        if e.code == "brief_not_found" and eff.sync_mode == "auto" and eff.repo_path is not None and not did_pre_sync:
+            _pre_sync_rebase_push(eff, force=True)
+            did_pre_sync = True
+            brief_dir = _resolve_brief_dir(args.brief, eff)
+            meta_path = brief_dir / META_FILENAME
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        elif e.code == "brief_not_found" and eff.sync_mode == "branch-mr":
+            branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
+            if branch_mr_hit is None:
+                raise
+            assert eff.repo_path is not None
+            _, _, hit_rel_dir, meta = branch_mr_hit
+            brief_dir = (eff.repo_path / hit_rel_dir).resolve()
+            meta_path = brief_dir / META_FILENAME
+        else:
             raise
-        branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
-        if branch_mr_hit is None:
-            raise
-        assert eff.repo_path is not None
-        _, _, hit_rel_dir, meta = branch_mr_hit
-        brief_dir = (eff.repo_path / hit_rel_dir).resolve()
-        meta_path = brief_dir / META_FILENAME
     else:
         meta_path = brief_dir / META_FILENAME
         if not meta_path.is_file():
@@ -1961,6 +2004,18 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
             raise BriefError("invalid_meta", f"meta.json 解析失败：{e}", exit_code=1) from e
+
+    is_cross_host = bool(meta.get("cross_host")) or bool(
+        meta.get("host") and _normalize_host(str(meta["host"])) != eff.host
+    )
+    will_sync_now = eff.sync_mode == "rebase-push" or (
+        eff.sync_mode == "auto" and eff.repo_path is not None and (force_sync or is_cross_host)
+    )
+    if will_sync_now and not did_pre_sync:
+        _pre_sync_rebase_push(eff, force=True)
+        did_pre_sync = True
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
     brief_id = str(meta.get("brief_id") or brief_dir.name)
     slug = str(meta.get("slug") or brief_id)
@@ -2051,12 +2106,19 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             "recorded_at": now_iso,
         }
 
+    brief_entry_path = (
+        str(brief_dir / BRIEF_FILENAME)
+        if (brief_dir / BRIEF_FILENAME).is_file() or meta.get("brief_path")
+        else None
+    )
+
     def _build_verify_failed_output(fail_sync: dict) -> dict:
         return {
             "ok": False,
             "error": "verify_failed",
             "message": f"verify_cmd 执行失败（rc={verify_rc}），拒绝标记 DONE",
             "brief_id": brief_id,
+            "pointer": _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_entry_path, fail_sync.get("sync_commit")),
             "status": "VERIFY_FAILED",
             "verify_rc": verify_rc,
             "verify_log": verify_log_path,
@@ -2065,7 +2127,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         }
 
     stored_result_paths, stored_result_path_entries = _normalize_synced_repo_path_entries(
-        eff, result_path_pairs
+        eff, result_path_pairs, sync_active=(will_sync_now or eff.sync_mode == "branch-mr")
     )
     sync_info = {
         "synced": False,
@@ -2128,11 +2190,11 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         if eff.repo_path is not None:
             sync_hint = _sync_hint(eff.repo_path, eff.remote, task_branch)
     else:
-        _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir)
+        _validate_synced_repo_paths(eff, result_paths, brief_dir=brief_dir, enabled=will_sync_now)
         verified_base_sha: str | None = None
         if should_verify and verify_cmd:
             verify_rc, verify_log_text, verified_base_sha = _execute_verify_for_record(
-                verify_cmd, meta, eff, args.verify_timeout
+                verify_cmd, meta, eff, args.verify_timeout, use_worktree=will_sync_now
             )
             _atomic_write_text(log_file, verify_log_text)
             verify_log_path = str(log_file)
@@ -2140,13 +2202,13 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             fail_payload = _build_fail_payload()
             _atomic_write_json(result_json_path, fail_payload)
             done_marker_path.unlink(missing_ok=True)
-            if eff.sync_mode == "rebase-push" and rel_task_dir:
+            if will_sync_now and rel_task_dir:
                 sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "record")
             return _build_verify_failed_output(sync_info), 1
 
         _atomic_write_json(result_json_path, _build_result_payload())
         _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
-        if eff.sync_mode == "rebase-push" and rel_task_dir:
+        if will_sync_now and rel_task_dir:
             sync_info = _post_write_rebase_push(
                 eff,
                 rel_task_dir,
@@ -2157,6 +2219,8 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             )
             if eff.repo_path is not None:
                 sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+
+    pointer = _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_entry_path, sync_info["sync_commit"])
 
     # 自动 reply_chain pop_last
     raw_chain = list(meta.get("reply_chain") or [])
@@ -2185,6 +2249,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     out: dict = {
         "ok": True,
         "brief_id": brief_id,
+        "pointer": pointer,
         "slug": slug,
         "status": args.status,
         "summary": args.summary,
@@ -2325,17 +2390,27 @@ def _read_full_result_content(
 
 def _inspect(args: argparse.Namespace) -> dict | str:
     eff = _resolve_effective_config(args)
-    if eff.sync_mode == "rebase-push":
-        _pre_sync_rebase_push(eff)
+    did_pre_sync = False
+    if eff.sync_mode == "rebase-push" or (
+        eff.sync_mode == "auto" and eff.repo_path is not None
+        and (bool(getattr(args, "sync", False)) or _brief_has_missing_local_sha(args.brief, eff))
+    ):
+        _pre_sync_rebase_push(eff, force=True)
+        did_pre_sync = True
 
     branch_mr_hit: tuple[str, str, str, dict] | None = None
     try:
         brief_dir = _resolve_brief_dir(args.brief, eff)
     except BriefError as e:
-        if e.code != "brief_not_found" or eff.sync_mode != "branch-mr":
-            raise
-        branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
-        if branch_mr_hit is None:
+        if e.code == "brief_not_found" and eff.sync_mode == "auto" and eff.repo_path is not None and not did_pre_sync:
+            _pre_sync_rebase_push(eff, force=True)
+            did_pre_sync = True
+            brief_dir = _resolve_brief_dir(args.brief, eff)
+        elif e.code == "brief_not_found" and eff.sync_mode == "branch-mr":
+            branch_mr_hit = _find_branch_mr_meta(eff, args.brief)
+            if branch_mr_hit is None:
+                raise
+        else:
             raise
     else:
         if (
@@ -2389,6 +2464,15 @@ def _inspect(args: argparse.Namespace) -> dict | str:
             raise BriefError("invalid_meta", f"meta.json 解析失败：{e}", exit_code=1) from e
 
         result_json_path = brief_dir / RESULT_JSON_FILENAME
+        done_exists = (brief_dir / DONE_FILENAME).is_file()
+        is_cross_host = bool(meta.get("cross_host")) or bool(
+            meta.get("host") and _normalize_host(str(meta["host"])) != eff.host
+        )
+        if eff.sync_mode == "auto" and eff.repo_path is not None and not did_pre_sync and not done_exists and is_cross_host:
+            _pre_sync_rebase_push(eff, force=True)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            done_exists = (brief_dir / DONE_FILENAME).is_file()
+
         result_data = None
         if result_json_path.is_file():
             try:
@@ -2396,7 +2480,6 @@ def _inspect(args: argparse.Namespace) -> dict | str:
             except (OSError, json.JSONDecodeError) as e:
                 raise BriefError("invalid_result", f"RESULT.json 解析失败：{e}", exit_code=1) from e
 
-        done_exists = (brief_dir / DONE_FILENAME).is_file()
         if args.full:
             return _read_full_result_content(
                 eff,
@@ -2437,6 +2520,128 @@ def _inspect(args: argparse.Namespace) -> dict | str:
 
 
 # ============================================================
+# 子命令：sync（定期批量提交并推送本机积压 brief）
+# ============================================================
+
+
+def _collect_pending_brief_dirs(repo: Path, *, host: str, all_hosts: bool) -> tuple[list[str], list[str]]:
+    top = _run_git(repo, "rev-parse", "--show-toplevel")
+    wt = Path(top.stdout.strip()).resolve() if top.returncode == 0 and top.stdout.strip() else repo
+    st = subprocess.run(
+        ["git", "-C", str(wt), "status", "--porcelain", "-z", "--untracked-files=all"],
+        capture_output=True,
+        check=False,
+    )
+    if st.returncode != 0:
+        raise BriefError("git_sync_failed", f"git status 失败：{st.stderr.decode('utf-8', 'replace').strip()}", exit_code=1)
+
+    tokens, i, changed = st.stdout.split(b"\x00"), 0, []
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) >= 4:
+            changed.append(entry[3:].decode("utf-8", "surrogateescape"))
+            if (b"R" in entry[:2] or b"C" in entry[:2]) and i < len(tokens):
+                changed.append(tokens[i].decode("utf-8", "surrogateescape"))
+                i += 1
+
+    found: dict[str, dict] = {}
+    for wt_rel in changed:
+        abs_p = (wt / wt_rel).resolve()
+        if not abs_p.is_relative_to(repo) or abs_p == repo:
+            continue
+        cur = Path(abs_p.relative_to(repo).as_posix()).parent
+        while cur.as_posix() not in ("", ".") and cur.as_posix() not in found:
+            meta_file = repo / cur / META_FILENAME
+            raw = (
+                meta_file.read_text(encoding="utf-8")
+                if meta_file.is_file()
+                else _git_show_optional(wt, "HEAD", (repo / cur / META_FILENAME).relative_to(wt).as_posix())
+            )
+            if raw is not None:
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    obj = None
+                if isinstance(obj, dict) and ("brief_id" in obj or "schema_version" in obj):
+                    found[cur.as_posix()] = obj
+                    break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    pending_dirs, brief_ids = [], []
+    for rel_dir in sorted(found):
+        meta = found[rel_dir]
+        if not all_hosts and (not meta.get("host") or _normalize_host(str(meta["host"])) != host):
+            continue
+        pending_dirs.append(rel_dir)
+        brief_ids.append(str(meta.get("brief_id") or Path(rel_dir).name))
+    return pending_dirs, brief_ids
+
+
+def _sync(args: argparse.Namespace) -> dict:
+    eff = _resolve_effective_config(args)
+    repo = _validate_git_repo_path(eff.repo_path, sync_mode=eff.sync_mode).resolve()
+    _ensure_on_target_branch(repo, eff.branch)
+    pending_dirs, brief_ids = _collect_pending_brief_dirs(
+        repo, host=eff.host, all_hosts=bool(getattr(args, "all_hosts", False))
+    )
+    if getattr(args, "dry_run", False):
+        return {
+            "ok": True, "dry_run": True, "host": eff.host, "repo_path": str(repo),
+            "pending_count": len(pending_dirs), "pending_dirs": pending_dirs,
+            "pending_briefs": brief_ids, "synced": False,
+        }
+
+    if pending_dirs:
+        add_proc = _run_git(repo, "add", "-A", "--", *pending_dirs)
+        if add_proc.returncode != 0:
+            raise BriefError("git_sync_failed", f"git add 失败：{_git_err_detail(add_proc)}", exit_code=1)
+        diff_proc = _run_git(repo, "diff", "--cached", "--quiet", "--", *pending_dirs)
+        if diff_proc.returncode == 1:
+            msg = f"task({eff.host}): batch sync {len(pending_dirs)} brief(s)"
+            commit_proc = _run_git(repo, "commit", "--only", "-m", msg, "--", *pending_dirs)
+            if commit_proc.returncode != 0:
+                raise BriefError("git_sync_failed", f"git commit --only 失败：{_git_err_detail(commit_proc)}", exit_code=1)
+        elif diff_proc.returncode != 0:
+            raise BriefError("git_sync_failed", f"git diff --cached 失败：{_git_err_detail(diff_proc)}", exit_code=1)
+
+    push_refspec = f"refs/heads/{eff.branch}:refs/heads/{eff.branch}"
+    has_remote_branch, pushed, last_err = False, False, ""
+    for attempt in range(2):
+        _ensure_on_target_branch(repo, eff.branch)
+        has_remote_branch = _fetch_remote_branch(repo, eff.remote, eff.branch)
+        if has_remote_branch:
+            pull_proc = _run_git(repo, "pull", "--rebase", "--autostash", eff.remote, eff.branch)
+            if pull_proc.returncode != 0:
+                _abort_rebase_if_in_progress(repo)
+                raise BriefError("git_sync_failed", f"git pull --rebase 失败：{_git_err_detail(pull_proc)}", exit_code=1)
+        has_head = _run_git(repo, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
+        if has_remote_branch and has_head:
+            cnt = _run_git(repo, "rev-list", "--count", f"refs/remotes/{eff.remote}/{eff.branch}..HEAD")
+            need_push = cnt.returncode == 0 and int((cnt.stdout or "0").strip() or "0") > 0
+        else:
+            need_push = (not has_remote_branch) and has_head
+        if not need_push:
+            break
+        push_proc = _run_git(repo, "push", eff.remote, push_refspec)
+        if push_proc.returncode == 0:
+            pushed = True
+            break
+        last_err = _git_err_detail(push_proc)
+        if attempt == 1:
+            raise BriefError("git_sync_failed", f"git push 失败（已重试）：{last_err}", exit_code=1)
+
+    return {
+        "ok": True, "dry_run": False, "host": eff.host, "repo_path": str(repo),
+        "pulled": has_remote_branch, "synced": pushed, "pending_count": len(pending_dirs),
+        "synced_briefs": brief_ids, "sync_commit": _short_head(repo) if pushed else None,
+        "sync_branch": eff.branch,
+    }
+
+
+# ============================================================
 # CLI 入口
 # ============================================================
 
@@ -2471,5 +2676,12 @@ def cli_inspect(args: argparse.Namespace) -> None:
             sys.stdout.flush()
         else:
             _io.emit(res)
+    except BriefError as e:
+        _io.emit_error(e.code, e.message, exit_code=e.exit_code)
+
+
+def cli_sync(args: argparse.Namespace) -> None:
+    try:
+        _io.emit(_sync(args))
     except BriefError as e:
         _io.emit_error(e.code, e.message, exit_code=e.exit_code)

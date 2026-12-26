@@ -580,3 +580,16 @@ def test_brief_timezone_valid_values(raw: str, expected: str):
 def test_brief_timezone_invalid_values(raw: str):
     with pytest.raises(_config.ConfigError, match="timezone"):
         _config.BriefConfig(timezone=raw)
+
+
+def test_brief_sync_mode_auto_supported(tmp_path: Path):
+    assert _config.SUPPORTED_BRIEF_SYNC_MODES == ("none", "auto", "rebase-push", "branch-mr")
+    assert _config.BriefConfig().sync_mode == "none"
+    assert _config.BriefConfig(sync_mode="auto").sync_mode == "auto"
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    _write(repo / ".npc" / "config.toml", '[brief]\nsync_mode = "auto"\n')
+    cfg = _config.load_config(repo, home=home)
+    assert cfg.brief.sync_mode == "auto"

@@ -3667,3 +3667,223 @@ def test_brief_timezone_buckets_offsets_and_priority(
     )
     assert code == 2
     assert err_env["error"] == "invalid_config"
+
+
+# ============================================================
+# sync_mode="auto" / --sync / pointer / host fallback / sync
+# ============================================================
+
+
+def test_sync_flag_conflicts_and_missing_repo(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+    for argv in (
+        ["--task-log-dir", str(log_dir), "brief", "pack", "--slug", "c1", "--summary", "s", "--sync"],
+        ["--task-log-dir", str(log_dir), "brief", "record", "--brief", "x", "--status", "DONE", "--summary", "s", "--sync"],
+        ["--task-log-dir", str(log_dir), "brief", "inspect", "--brief", "x", "--sync"],
+    ):
+        code, err = _run_json(argv, capsys=capsys)
+        assert code == 2 and err["error"] == "conflicting_args"
+    code, err = _run_json(
+        ["--task-log-dir", str(log_dir), "brief", "pack", "--slug", "c2", "--summary", "s", "--sync-mode", "auto", "--sync"],
+        capsys=capsys,
+    )
+    assert code == 2 and err["error"] == "invalid_sync_config"
+
+
+def test_auto_same_host_no_remote_and_pointer_host_fallback(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "local-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "local@test.local")
+    _git(repo, "config", "user.name", "Local")
+    (repo / "README.md").write_text("# local\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("NPC_BRIEF_HOST", "node-a")
+
+    real_run = subprocess.run
+
+    def _no_net(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            assert not (set(cmd[1:]) & {"fetch", "pull", "push", "worktree", "ls-remote"}), f"unexpected {cmd}"
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _no_net)
+
+    code, pack_out = _run_json(
+        [
+            "brief", "pack", "--slug", "same-host", "--summary", "同机免推",
+            "--verify", "python3 -c 'import pathlib; assert pathlib.Path(\"README.md\").exists()'",
+            "--repo-path", str(repo), "--host", "node-a", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and pack_out["sync_mode"] == "auto" and pack_out["synced"] is False
+    assert "-node-a-same-host-" in pack_out["brief_id"]
+    assert pack_out["pointer"].endswith("/BRIEF.md") and "@" not in pack_out["pointer"]
+
+    code, insp1 = _run_json(["brief", "inspect", "--brief", pack_out["pointer"], "--repo-path", str(repo), "--sync-mode", "auto"], capsys=capsys)
+    assert code == 0 and insp1["status"] == "PENDING"
+
+    code, rec = _run_json(
+        [
+            "brief", "record", "--brief", pack_out["pointer"], "--status", "DONE", "--summary", "完成",
+            "--repo-path", str(repo), "--host", "node-a", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec["synced"] is False and rec["verify_rc"] == 0 and rec["pointer"] == pack_out["pointer"]
+
+    code, insp2 = _run_json(["brief", "inspect", "--brief", rec["pointer"], "--repo-path", str(repo), "--sync-mode", "auto"], capsys=capsys)
+    assert code == 0 and insp2["status"] == "DONE" and insp2["done"] is True
+
+
+def test_auto_cross_host_explicit_sync_and_missing_sha(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a, repo_b = clones["host-a"], clones["host-b"]
+    mesh = tmp_path / "mesh.json"
+    mesh.write_text(
+        json.dumps({"environmentId": "env-a", "threads": {"remote-b": {"threadId": "t-b", "environmentId": "env-b"}}}),
+        encoding="utf-8",
+    )
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, p_cross = _run_json(
+        [
+            "brief", "pack", "--slug", "cross", "--summary", "跨机自动推",
+            "--to", "remote-b", "--mesh-file", str(mesh),
+            "--repo-path", str(repo_a), "--host", "host-a", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and p_cross["synced"] is True and p_cross["sync_mode"] == "auto"
+    assert p_cross["pointer"].endswith(f"@{p_cross['sync_commit']}")
+
+    code, p_force = _run_json(
+        [
+            "brief", "pack", "--slug", "force", "--summary", "强制推",
+            "--repo-path", str(repo_a), "--host", "host-a", "--sync-mode", "auto", "--sync",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and p_force["synced"] is True and p_force["sync_mode"] == "auto"
+
+    # host-b 异机 record 自动拉取并立即推回 DONE
+    code, rec_b = _run_json(
+        [
+            "brief", "record", "--brief", p_cross["pointer"], "--status", "DONE", "--summary", "v1",
+            "--repo-path", str(repo_b), "--host", "host-b", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec_b["synced"] is True and rec_b["sync_mode"] == "auto"
+
+    # host-a inspect 跨机未完成任务自动拉取远端 DONE
+    monkeypatch.setenv("NPC_BRIEF_HOST", "host-a")
+    code, insp_a = _run_json(
+        ["brief", "inspect", "--brief", p_cross["brief_id"], "--repo-path", str(repo_a), "--sync-mode", "auto"],
+        capsys=capsys,
+    )
+    assert code == 0 and insp_a["status"] == "DONE" and insp_a["summary"] == "v1"
+
+    # host-b 更新结果后，host-a 本地虽已有 DONE，传新 @SHA 仍自动拉取
+    code, rec_b2 = _run_json(
+        [
+            "brief", "record", "--brief", p_cross["brief_id"], "--status", "DONE", "--summary", "v2",
+            "--repo-path", str(repo_b), "--host", "host-b", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec_b2["synced"] is True
+    code, insp_a2 = _run_json(
+        ["brief", "inspect", "--brief", rec_b2["pointer"], "--repo-path", str(repo_a), "--sync-mode", "auto"],
+        capsys=capsys,
+    )
+    assert code == 0 and insp_a2["summary"] == "v2"
+
+
+def test_brief_sync_batch_dry_run_isolation_and_retry(tmp_path: Path, monkeypatch, capsys):
+    bare, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    repo_a, repo_b = clones["host-a"], clones["host-b"]
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, p1 = _run_json(
+        [
+            "brief", "pack", "--slug", "zh-task", "--summary", "中文路径批量",
+            "--layout", "{host}/任务/{yyyy_mm_dd}/{task_id}",
+            "--repo-path", str(repo_a), "--host", "host-a", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    code, p_other = _run_json(
+        [
+            "brief", "pack", "--slug", "other", "--summary", "他机忽略",
+            "--repo-path", str(repo_a), "--host", "host-b", "--sync-mode", "auto",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    (repo_a / "unrelated.txt").write_text("leave me\n", encoding="utf-8")
+
+    # --dry-run 只预览本机
+    code, dry = _run_json(["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a", "--dry-run"], capsys=capsys)
+    assert code == 0 and dry["dry_run"] is True and dry["synced"] is False
+    assert dry["pending_briefs"] == [p1["brief_id"]]
+
+    # 正式 sync：不误提杂项与他机目录
+    code, synced = _run_json(["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"], capsys=capsys)
+    assert code == 0 and synced["synced"] is True and synced["synced_briefs"] == [p1["brief_id"]]
+    committed = _git(repo_a, "show", "--name-only", "--format=", "HEAD").stdout.splitlines()
+    assert "unrelated.txt" not in committed and not any(x.startswith("host-b/") for x in committed)
+    assert any("任务" in str(x) for x in (repo_b / "host-a").rglob("*")) or _git(repo_b, "pull", "origin", "main").returncode == 0
+    assert any("任务" in str(x) for x in (repo_b / "host-a").rglob("*"))
+
+    # --all-hosts 补推他机，且模拟断网后无新脏文件自动补推
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 1, "", "offline")
+        if isinstance(cmd, (list, tuple)) and "push" in cmd else real_run(cmd, *a, **kw),
+    )
+    code, offline = _run_json(["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a", "--all-hosts"], capsys=capsys)
+    assert code == 1 and offline["error"] == "git_sync_failed"
+
+    monkeypatch.setattr(subprocess, "run", real_run)
+    code, recovered = _run_json(["brief", "sync", "--repo-path", str(repo_a), "--host", "host-a"], capsys=capsys)
+    assert code == 0 and recovered["pending_count"] == 0 and recovered["synced"] is True
+    assert _git(repo_a, "rev-parse", "HEAD").stdout.strip() == _git(bare, "rev-parse", "main").stdout.strip()
+
+
+def test_brief_sync_empty_unborn_repo_and_subdir(tmp_path: Path, monkeypatch, capsys):
+    bare = tmp_path / "empty.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True, text=True)
+    wt = tmp_path / "unborn"
+    sub = wt / "briefs"
+    sub.mkdir(parents=True)
+    _git(wt, "init", "-b", "main")
+    _git(wt, "config", "user.email", "u@test.local")
+    _git(wt, "config", "user.name", "U")
+    _git(wt, "remote", "add", "origin", str(bare))
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    code, empty_sync = _run_json(["brief", "sync", "--repo-path", str(sub), "--host", "h1"], capsys=capsys)
+    assert code == 0 and empty_sync["synced"] is False and empty_sync["sync_commit"] is None
+
+    code, p = _run_json(
+        ["brief", "pack", "--slug", "first", "--summary", "空仓子目录首个提交", "--repo-path", str(sub), "--host", "h1", "--sync-mode", "auto"],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, first_sync = _run_json(["brief", "sync", "--repo-path", str(sub), "--host", "h1"], capsys=capsys)
+    assert code == 0 and first_sync["synced"] is True and first_sync["pending_count"] == 1
+    assert _git(wt, "rev-parse", "HEAD").stdout.strip() == _git(bare, "rev-parse", "main").stdout.strip()

@@ -2403,7 +2403,7 @@ monitor: 3 open, 2 pending | *#12 CHECK_IN impl-003 -> agent:a1b2; #9 DONE_SIGNA
 
 监控只维护自己的检查点，不直接发宿主消息、停止进程或修改 Git/业务 state。恢复时先 `tick` 补算离线期间到期的终态与截止时间，保留未完成 action 与计时；缺少转录不等于任务完成。`npc watch` 仍提供只读活动快照，供核对漏登任务；只有真实通知能力或主 session 的有界等待才能驱动干预，单独运行 follow 不等于自治控制。
 
-## 无状态文件指针协议：`npc brief`（`pack` / `record` / `inspect`）
+## 无状态文件指针协议：`npc brief`（`pack` / `record` / `inspect` / `sync`）
 
 脱离 `openspec` / `STATE_JSON` / 守护进程的轻量任务打包与结单回执协议。默认（未配置 `[brief]`）为纯本地零依赖模式：读写 `<task_log_dir>/briefs/<task_id>/`，零 git 调用。
 
@@ -2416,7 +2416,7 @@ monitor: 3 open, 2 pending | *#12 CHECK_IN impl-003 -> agent:a1b2; #9 DONE_SIGNA
 repo_path = "/path/to/tasks-repo"                     # 可选；省略则落本地 task_log/<proj_key>/briefs
 host = "node-a"                                       # 可选；省略则取短 hostname
 layout = "{host}/{yyyy_mm}/{yyyy_mm_dd}/{task_id}"    # 可选；占位符 host/yyyy/mm/yyyy_mm/yyyy_mm_dd/proj_key/task_id，须含 {task_id}
-sync_mode = "none"                                    # none（默认）| rebase-push | branch-mr
+sync_mode = "none"                                    # none（默认）| auto | rebase-push | branch-mr
 remote = "origin"
 branch = "main"
 mesh_file = "/path/to/mesh.json"                      # 可选；仅当同时传 --to 时启用跨主机判定
@@ -2430,6 +2430,7 @@ timezone = "local"                                    # 可选；local（默认�
 ### 同步策略（`sync_mode`）
 
 - `none`（默认）：纯本地文件系统，零 git 命令。若启用可选 `mesh_file` 且判定为跨主机，要求至少一个 `--path` 指向已 commit & push 的共享 Git 仓文件，并在信封中附 `sync:` 拉取提示。
+- `auto`：同机日常 `pack` / `record` / `inspect` 免推直写本地 `<repo_path>/...`（未配置 `repo_path` 时退化为本地 `task_log/<proj_key>/briefs`），热路径零网络同步；跨机任务（`mesh` `cross_host=true` 或 `meta.host != eff.host`）、本地未命中 / 缺 `@SHA` 或显式传 `--sync` 时自动走 `rebase-push` 立即同步。积压的同机 brief 通过 `npc brief sync` 批量提交并推送。
 - `rebase-push`：读/写前强制 `git fetch` + `git pull --rebase --autostash`，写后仅对当前任务目录执行 `git add` + `git commit --only` + 二次 rebase + `push`（遇竞争自动重试一次）。
 - `branch-mr`：切独立分支 `task/<host>/<task_id>` 提交并推送到远端，自动从 remote URL 推导 GitHub PR 或 GitLab MR 创建链接（本地 bare 路径返回 `null`），`finally` 自动切回原分支。
 
@@ -2442,12 +2443,15 @@ npc brief pack \
   [--body-file <path> | --stdin | --body "<text>"] \
   [--verify "<cmd>"] [--role implement|review|triage] \
   [--from <k>] [--to <k>] [--hop 1..3] [--reply-chain "k1,k2"] [--trace <id>] \
-  [--repo-path P] [--host H] [--layout L] [--sync-mode M] [--remote R] [--branch B] [--mesh-file F] [--timezone TZ] [--config C]
+  [--repo-path P] [--host H] [--layout L] [--sync-mode M] [--sync] [--remote R] [--branch B] [--mesh-file F] [--timezone TZ] [--config C]
 ```
 
 - 已有文件通过 `--path`（别名 `--ref` / `--shared-ref`）免拷贝直传；仅在传 `--body*` 或配置 `repo_path` 时写出 `BRIEF.md`。
 - 不设硬字节封顶报错：摘要超过 250 字仅附 `"warning": "summary_long_prefer_file"`，`spawn_bytes` 仅供观测。
+- 顶层返回 `"pointer"` 字段：仓内模式为相对路径（有 `sync_commit` 时附 `@<sha>`），本地模式为绝对路径，可直接原样传给 `inspect --brief` / `record --brief`。
 - 经验隔离：`--role review` 物理跳过经验召回（`experience_skipped="review-role-isolated"`）；`--role implement` 在 `[experience].enabled = true` 时旁路软召回。
+- `--sync` 显式要求立即执行 Git `rebase-push` 同步（与 `sync_mode="none"` 或缺 `repo_path` 冲突报错 exit `2`）。
+- 未传 `--from` 时 `brief_id` 主机段默认使用归一化后的 `eff.host`。
 
 ### `npc brief record`
 
@@ -2458,18 +2462,30 @@ npc brief record \
   --summary "<约100字结论>" \
   [--path <file> ...] [--result-md <file>] [--files <csv>] [--commit <sha>] [--mr <url>] \
   [--run-verify | --skip-verify-reason "<reason>"] [--verify-timeout 300] \
-  [--repo-path P] [--host H] [--sync-mode M] [--remote R] [--branch B] [--timezone TZ] [--config C]
+  [--repo-path P] [--host H] [--sync-mode M] [--sync] [--remote R] [--branch B] [--timezone TZ] [--config C]
 ```
 
-- `rebase-push` 模式下先 `fetch + pull --rebase --autostash` 再读 `meta.json`。
+- `rebase-push` 模式下先 `fetch + pull --rebase --autostash` 再读 `meta.json`；`auto` 模式下仅在跨机任务、本地未命中 / 缺 `@SHA` 或显式 `--sync` 时执行拉取与立即推回。
 - `meta.json` 含 `verify_cmd` 且 `status=DONE`（未给 `--skip-verify-reason`）或显式 `--run-verify` 时真实执行校验命令，失败时拒绝写 `DONE`、保存 `status="VERIFY_FAILED"` 到 `RESULT.json` 并 exit `1`。
-- 自动执行 `reply_chain` 的 `pop_last`，输出 `callback_target`、`remaining_reply_chain` 与 `[CALLBACK]` 消息文本。
+- 顶层返回 `"pointer"` 字段（与 `pack` 同口径），并自动执行 `reply_chain` 的 `pop_last`，输出 `callback_target`、`remaining_reply_chain` 与 `[CALLBACK]` 消息文本。
 
 ### `npc brief inspect`
 
 ```bash
-npc brief inspect --brief <task_id|path|path@SHA> [--full] [--repo-path P] [--sync-mode M] [--remote R] [--branch B] [--timezone TZ] [--config C]
+npc brief inspect --brief <task_id|path|path@SHA> [--full] [--repo-path P] [--sync-mode M] [--sync] [--remote R] [--branch B] [--timezone TZ] [--config C]
 ```
 
 - 默认输出单行 JSON 摘要（未结单时 `status="PENDING"`），跨主机按本机桶优先再扫描全部其他主机桶解析裸 `task_id`。
+- `auto` 模式下同机任务直接本地读盘；本地未命中、显式 `--sync` 或跨机未完成任务（`not done` 且 `cross_host` 或 `meta.host != eff.host`）自动执行一次拉取后重读。
 - `--full` 输出 `RESULT.md` 原文（缺失 exit `3`）。
+
+### `npc brief sync`
+
+```bash
+npc brief sync [--repo-path P] [--host H] [--remote R] [--branch B] [--timezone TZ] [--all-hosts] [--dry-run] [--config C]
+```
+
+- 扫描 `repo_path` 中未跟踪/修改/删除的变更路径（`git status --porcelain -z --untracked-files=all`，兼容中文/特殊字符及 `R`/`C` 双路径），定位合法 brief 任务目录（本地缺 `meta.json` 时用 `HEAD:<dir>/meta.json` 兜底识别已跟踪目录）。
+- 默认仅纳入 `meta.host == eff.host`（归一化后相等）的任务目录，绝不误提交仓库内其他无关文件或他机目录；`--all-hosts` 纳入全部合法 brief 任务目录。
+- `--dry-run` 仅预览待同步任务目录（不做任何 Git 写操作或网络请求）；非 `--dry-run` 时先 `git commit --only` 批量提交，再 `fetch` + `pull --rebase --autostash` 并按需 `push`（上次断网已提交未推送的提交会在下次 `sync` 自动补推，最多重试 2 次）。
+- stdout：`{"ok": true, "dry_run": false, "host", "repo_path", "pulled", "synced", "pending_count", "synced_briefs", "sync_commit", "sync_branch"}`。
