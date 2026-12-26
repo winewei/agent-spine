@@ -199,7 +199,9 @@ def _validate_git_repo_path(repo_path: Path | None, *, sync_mode: str | None = N
     return repo_path
 
 
-def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
+def _resolve_effective_config(
+    args: argparse.Namespace, *, inherit_subagent_sync: bool = False
+) -> EffectiveBriefConfig:
     """按 CLI > env > config.toml > 开源默认 解析 ``brief`` 生效配置。"""
     proj_root, proj_key = _detect_proj_root_no_git(Path.cwd())
 
@@ -232,6 +234,12 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
             else _config.DEFAULT_BRIEF_LOCAL_LAYOUT
         )
 
+    explicit_task_log = _arg_opt(args, "task_log_dir")
+    if explicit_task_log:
+        local_briefs_root = (Path(explicit_task_log).expanduser().resolve() / "briefs")
+    else:
+        local_briefs_root = (_paths.task_log_dir_for(proj_root) / "briefs").resolve()
+
     raw_mode = _arg_opt(args, "mode")
     is_subagent_pack = (
         raw_mode == "subagent"
@@ -242,7 +250,18 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
         or _env_opt(ENV_SYNC_MODE) is not None
         or bool(getattr(args, "sync", False))
     )
-    if is_subagent_pack and not explicit_sync_choice:
+    inherited_subagent_none = False
+    if inherit_subagent_sync and not explicit_sync_choice:
+        peeked = _peek_local_meta_for_record(
+            _arg_opt(args, "brief") or "",
+            repo_path=repo_path,
+            local_briefs_root=local_briefs_root,
+            preferred_host=host,
+        )
+        if peeked and peeked.get("mode") == "subagent" and peeked.get("sync_mode") == "none":
+            inherited_subagent_none = True
+
+    if (is_subagent_pack and not explicit_sync_choice) or inherited_subagent_none:
         sync_mode = "none"
     else:
         sync_mode = _pick("sync_mode", ENV_SYNC_MODE, bcfg.sync_mode) or "none"
@@ -271,12 +290,6 @@ def _resolve_effective_config(args: argparse.Namespace) -> EffectiveBriefConfig:
         timezone = _config.validate_brief_timezone(timezone_raw, source="runtime")
     except _config.ConfigError as e:
         raise BriefError("invalid_config", str(e), exit_code=2) from e
-
-    explicit_task_log = _arg_opt(args, "task_log_dir")
-    if explicit_task_log:
-        local_briefs_root = (Path(explicit_task_log).expanduser().resolve() / "briefs")
-    else:
-        local_briefs_root = (_paths.task_log_dir_for(proj_root) / "briefs").resolve()
 
     if repo_path is not None:
         storage_root = repo_path
@@ -2041,6 +2054,89 @@ def _run_verify_in_group(
         return 124, stdout_s, stderr_s, True
 
 
+_SHELL_CONTROL_TOKENS = frozenset({"&&", "||", "|", ";", "&"})
+_SHELL_BASENAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
+
+
+def _is_explicit_shell_c(argv: list[str]) -> bool:
+    if len(argv) < 3:
+        return False
+    exe = Path(argv[0]).name.lower()
+    if exe not in _SHELL_BASENAMES:
+        return False
+    return any(
+        tok in ("-c", "-lc", "-ec") or (tok.startswith("-") and "c" in tok[1:])
+        for tok in argv[1:-1]
+    )
+
+
+def _peek_local_meta_for_record(
+    brief_arg: str,
+    *,
+    repo_path: Path | None,
+    local_briefs_root: Path,
+    preferred_host: str | None,
+) -> dict | None:
+    """纯本地读取 ``brief_arg`` 对应的 ``meta.json``（零 git 调用），仅用于继承 subagent 免推送约定。"""
+    raw = (brief_arg or "").strip()
+    if not raw:
+        return None
+    raw_path, _ = _strip_brief_sha_suffix(raw)
+    if ".." in raw_path.replace("\\", "/").split("/"):
+        return None
+    p = Path(raw_path).expanduser()
+    meta_file: Path | None = None
+    if p.is_file() and p.name in (BRIEF_FILENAME, META_FILENAME):
+        cand = p.resolve().parent / META_FILENAME
+        if cand.is_file():
+            meta_file = cand
+    elif p.is_dir():
+        cand = p.resolve() / META_FILENAME
+        if cand.is_file():
+            meta_file = cand
+    elif repo_path is not None and not p.is_absolute():
+        cand_dir = (repo_path.resolve() / p).resolve()
+        if cand_dir.is_relative_to(repo_path.resolve()):
+            target_dir = cand_dir.parent if cand_dir.is_file() and cand_dir.name in (BRIEF_FILENAME, META_FILENAME) else cand_dir
+            cand = target_dir / META_FILENAME
+            if cand.is_file():
+                meta_file = cand
+    if meta_file is None:
+        has_sep = os.sep in raw_path or (os.altsep is not None and os.altsep in raw_path)
+        if not has_sep and not raw_path.startswith((".", "~")):
+            hit: Path | None = None
+            if repo_path is not None and repo_path.is_dir():
+                hit = _find_task_dir_in_root(repo_path, raw_path, preferred_host)
+            if hit is None:
+                hit = _find_task_dir_in_root(local_briefs_root, raw_path, preferred_host)
+            if hit is not None and (hit / META_FILENAME).is_file():
+                meta_file = hit / META_FILENAME
+    if meta_file is None:
+        return None
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _git_worktree_info(path: Path) -> tuple[Path, Path] | None:
+    """若 ``path`` 位于 Git 工作树内，返回 ``(toplevel, common_git_dir)``；否则返回 ``None``。"""
+    cur = path.resolve()
+    if not any((cand / ".git").exists() for cand in (cur, *cur.parents)):
+        return None
+    proc = _run_git(cur, "rev-parse", "--show-toplevel", "--git-common-dir")
+    if proc.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    toplevel = Path(lines[0]).resolve()
+    common_raw = Path(lines[1])
+    common_dir = common_raw.resolve() if common_raw.is_absolute() else (toplevel / common_raw).resolve()
+    return toplevel, common_dir
+
+
 def _execute_verify_cmd(
     verify_cmd: str, verify_cwd: Path, timeout: int
 ) -> tuple[int, str]:
@@ -2049,6 +2145,18 @@ def _execute_verify_cmd(
         argv = shlex.split(verify_cmd)
         if not argv:
             raise ValueError("verify_cmd 为空")
+        if not _is_explicit_shell_c(argv):
+            bad_ops = [tok for tok in argv if tok in _SHELL_CONTROL_TOKENS]
+            if bad_ops:
+                ops_str = ", ".join(dict.fromkeys(bad_ops))
+                verify_rc = 2
+                verify_log_text = (
+                    f"$ {verify_cmd}\n"
+                    f"cwd: {verify_cwd}\n"
+                    f"rc: {verify_rc} (invalid verify_cmd: 检测到未包在 shell 中的控制符 {ops_str}；"
+                    "verify_cmd 以 shell=False 直接执行单条命令，多步命令请写入脚本或用 sh -c '...')\n"
+                )
+                return verify_rc, verify_log_text
         verify_rc, stdout_s, stderr_s, timed_out = _run_verify_in_group(
             argv, verify_cwd, timeout
         )
@@ -2086,7 +2194,14 @@ def _execute_verify_cmd(
 
 
 def _resolve_verify_cwd(meta: dict, eff: EffectiveBriefConfig) -> Path:
-    """解析 ``verify_cmd`` 执行目录：若 ``meta.cwd`` 位于来源同步仓内，则重映射到当前记录仓对应目录。"""
+    """解析 ``verify_cmd`` 执行目录。
+
+    优先级：
+    1. 来源同步仓内相对目录重映射到当前 ``eff.repo_path``（跨 clone 校验兼容）；
+    2. ``mode == "subagent"`` 时优先使用调用 ``record`` 的当前工作目录（避免误验主仓）；
+    3. 当前目录与 ``meta.cwd`` 属于同一 Git 仓库的不同 worktree 时，重映射到当前 worktree；
+    4. 回退 ``meta.cwd``（若存在）或当前目录。
+    """
     raw_cwd = meta.get("cwd")
     origin_repo_raw = meta.get("repo_path")
     if (
@@ -2104,9 +2219,23 @@ def _resolve_verify_cwd(meta: dict, eff: EffectiveBriefConfig) -> Path:
             if rebased.is_dir():
                 return rebased
             return eff.repo_path.resolve()
+    cur_cwd = Path.cwd().resolve()
+    if meta.get("mode") == "subagent" and cur_cwd.is_dir():
+        return cur_cwd
     if isinstance(raw_cwd, str) and raw_cwd.strip() and Path(raw_cwd).is_dir():
+        orig_cwd = Path(raw_cwd).expanduser().resolve()
+        if orig_cwd != cur_cwd:
+            orig_wt = _git_worktree_info(orig_cwd)
+            cur_wt = _git_worktree_info(cur_cwd)
+            if orig_wt is not None and cur_wt is not None and orig_wt[1] == cur_wt[1] and orig_wt[0] != cur_wt[0]:
+                try:
+                    rel_sub = orig_cwd.relative_to(orig_wt[0])
+                except ValueError:
+                    return cur_wt[0]
+                rebased = cur_wt[0] / rel_sub
+                return rebased if rebased.is_dir() else cur_wt[0]
         return Path(raw_cwd)
-    return Path.cwd()
+    return cur_cwd
 
 
 def _execute_verify_for_record(
@@ -2158,7 +2287,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             exit_code=2,
         )
 
-    eff = _resolve_effective_config(args)
+    eff = _resolve_effective_config(args, inherit_subagent_sync=True)
     force_sync = bool(getattr(args, "sync", False))
     did_pre_sync = False
 

@@ -11,7 +11,7 @@ agents 内容以宿主中立措辞收编到包资源 ``src/npc/playbooks/``，np
 按需分节（1.9.1）：``<file 去后缀>/<section>.md`` 下的文件是低频分支（恢复、
 发布回执、monitor 事件……）。它们不安装进宿主、不常驻 context，由常驻正文在
 触发条件出现时用 ``--section`` 取用，内容始终与已安装的 npc 版本一致。
-- ``npc playbook install --host claude|codex | --dest DIR``：物化到宿主的
+- ``npc playbook install --host claude|codex | --dest DIR``：安装到宿主的
   命令/技能目录（写盘副作用；结果 JSON 列出写入路径）
 
 安装目标（--host 预置）：

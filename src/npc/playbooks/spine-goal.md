@@ -44,9 +44,10 @@ npc goal init --project <proj> --intent "<真实目标>" \
 ```bash
 npc brief pack --project <proj> --node <node_id> --slug <slug> \
   --role implement --summary "<一句话任务>" \
-  --body-file <任务详情文件> --verify "<客观校验命令>"
+  --body-file <任务详情文件> --verify "pytest -q"
 ```
 
+- `--verify` 不经 shell 解析，直接执行单条命令；如需串联多条命令，请改用 `sh -c '...'`。
 - 命令会读取最新目标（遇到 `hard_hold` 会直接拒绝），把目标、硬红线、前提假设与停步条件写入代码仓外的 `BRIEF.md` 顶部。
 - 未显式传 `--sync` 或 `--sync-mode` 时默认本地写入，不触发远端 Git 推送。
 - `--role implement` 按需附加历史经验文件；`--role review` 自动跳过历史经验，保证写代码和代码审查分开。

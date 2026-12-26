@@ -1297,7 +1297,7 @@ exit code:
     )
     p_pb_install = sub_pb.add_parser(
         "install",
-        help="物化 playbooks 到宿主命令/技能目录（写盘副作用）",
+        help="安装 playbooks 到宿主命令/技能目录（会写入文件）",
         formatter_class=_EPILOG_FMT,
         epilog="""\
 --host 预置目标：

@@ -4289,3 +4289,179 @@ def test_brief_goal_http_end_to_end_and_soft_degrade(tmp_path: Path, monkeypatch
     assert r_deg["goal_synced"] is False
     assert r_deg.get("goal_sync_warning")
 
+
+def test_verify_cwd_uses_linked_worktree_for_subagent_and_thread(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "main-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "u@test.local")
+    _git(repo, "config", "user.name", "U")
+    (repo / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-m", "init")
+
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-b", "feat/wt-check", str(wt))
+    (wt / "check.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+
+    log_dir = tmp_path / "log"
+    for mode in ("subagent", "thread"):
+        monkeypatch.chdir(repo)
+        code, packed = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "pack", "--slug", f"wt-{mode}", "--summary", "worktree 校验",
+                "--mode", mode, "--verify", "python3 check.py",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0
+
+        # 在 linked worktree 中执行 record：必须校验 worktree 里返回 1 的 check.py 而非主仓里的 0
+        target_brief = packed["brief_path"] or packed["brief_id"]
+        monkeypatch.chdir(wt)
+        (wt / "check.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+        code, fail_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "未修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 1 and fail_rec["error"] == "verify_failed"
+
+        # 修好 worktree 内 check.py 返回 0 后再 record 才能通过
+        (wt / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        code, ok_rec = _run_json(
+            [
+                "--task-log-dir", str(log_dir),
+                "brief", "record", "--brief", target_brief,
+                "--status", "DONE", "--summary", "已修复",
+            ],
+            capsys=capsys,
+        )
+        assert code == 0 and ok_rec["status"] == "DONE" and ok_rec["verify_rc"] == 0
+
+
+def test_subagent_record_inherits_sync_mode_none_under_rebase_push_config(tmp_path: Path, monkeypatch, capsys):
+    _, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    tasks_repo = clones["host-a"]
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'[brief]\nrepo_path = "{tasks_repo}"\nhost = "host-a"\nsync_mode = "rebase-push"\n',
+        encoding="utf-8",
+    )
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("NPC_BRIEF_SYNC_MODE", raising=False)
+
+    real_run = subprocess.run
+
+    def _forbid_net_git(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            sub = set(cmd[1:])
+            assert not (sub & {"fetch", "pull", "push", "ls-remote"}), f"subagent 不应触发远端 git: {cmd}"
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_net_git)
+
+    code, pack_out = _run_json(
+        [
+            "brief", "pack", "--slug", "sub-no-push", "--summary", "subagent 免推",
+            "--mode", "subagent", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and pack_out["sync_mode"] == "none" and pack_out["synced"] is False
+
+    # 用 BRIEF.md 路径 record：必须继承 meta.json 的 sync_mode=none，不触发远端 fetch/pull/push
+    code, rec_by_path = _run_json(
+        [
+            "brief", "record", "--brief", pack_out["brief_path"],
+            "--status", "DONE", "--summary", "本地完成", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec_by_path["sync_mode"] == "none" and rec_by_path["synced"] is False
+
+    # 用裸 brief_id record：同样继承 sync_mode=none
+    code, rec_by_id = _run_json(
+        [
+            "brief", "record", "--brief", pack_out["brief_id"],
+            "--status", "DONE", "--summary", "本地再次记录", "--config", str(cfg_file),
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and rec_by_id["sync_mode"] == "none" and rec_by_id["synced"] is False
+
+
+def test_verify_cmd_rejects_bare_shell_operators(tmp_path: Path, monkeypatch, capsys):
+    work = tmp_path / "ws"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    log_dir = tmp_path / "log"
+
+    # true && false 原先在 shell=False 下会被 /usr/bin/true 忽略参数误判 rc=0，必须拦截
+    code, p1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "bare-and", "--summary", "裸连接符拦截",
+            "--verify", "true && false",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r1 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "record", "--brief", p1["brief_id"],
+            "--status", "DONE", "--summary", "尝试假通过",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1 and r1["error"] == "verify_failed" and r1["verify_rc"] == 2
+    assert "sh -c" in Path(r1["verify_log"]).read_text(encoding="utf-8")
+
+    # 显式 sh -c 'true && false' 正常执行并返回 false 的退出码 1
+    code, p2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "sh-c-and", "--summary", "显式 sh -c",
+            "--verify", "sh -c 'true && false'",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r2 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "record", "--brief", p2["brief_id"],
+            "--status", "DONE", "--summary", "显式执行失败",
+        ],
+        capsys=capsys,
+    )
+    assert code == 1 and r2["error"] == "verify_failed" and r2["verify_rc"] == 1
+
+    # 引号内的 && 字符串（如 python3 -c）不误拦
+    code, p3 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "pack", "--slug", "quoted-and", "--summary", "引号内不误拦",
+            "--verify", "python3 -c 'print(\"a && b\")'",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0
+    code, r3 = _run_json(
+        [
+            "--task-log-dir", str(log_dir),
+            "brief", "record", "--brief", p3["brief_id"],
+            "--status", "DONE", "--summary", "正常通过",
+        ],
+        capsys=capsys,
+    )
+    assert code == 0 and r3["verify_rc"] == 0
+
+
