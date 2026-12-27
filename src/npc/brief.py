@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from . import _io, config as _config, goal as _goal, hosts as _hosts, paths as _paths
+from . import _io, brief_ov, config as _config, experience, goal as _goal, hosts as _hosts, paths as _paths
 
 
 META_FILENAME = "meta.json"
@@ -1717,10 +1717,20 @@ def _pack(args: argparse.Namespace) -> dict:
     if cross_host and (eff.sync_mode == "none" or (eff.sync_mode == "auto" and eff.repo_path is None)):
         raw_paths, sync_hint = _validate_cross_host_shared_paths(raw_paths)
 
-    will_sync_now = eff.sync_mode == "rebase-push" or (
-        eff.sync_mode == "auto" and eff.repo_path is not None and (cross_host or bool(getattr(args, "sync", False)))
+    ov_relay = bool(getattr(args, "ov_relay", False))
+    bg_sync = bool(getattr(args, "bg_sync", False))
+    will_sync_now = (
+        not ov_relay
+        and (
+            eff.sync_mode == "rebase-push"
+            or (
+                eff.sync_mode == "auto"
+                and eff.repo_path is not None
+                and (cross_host or bool(getattr(args, "sync", False)))
+            )
+        )
     )
-    if will_sync_now:
+    if will_sync_now and not bg_sync:
         _pre_sync_rebase_push(eff, force=True)
 
     now = _now_in_timezone(eff.timezone)
@@ -1847,11 +1857,15 @@ def _pack(args: argparse.Namespace) -> dict:
         "sync_branch": planned_sync_branch,
         "mr_url": None,
     }
-    if will_sync_now:
+    if will_sync_now or bg_sync:
         _write_pack_files()
-        sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "pack")
-        if eff.repo_path is not None:
-            sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+        if will_sync_now and not bg_sync:
+            sync_info = _post_write_rebase_push(eff, rel_task_dir, slug, "pack")
+            if eff.repo_path is not None:
+                sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+        elif bg_sync and eff.repo_path is not None:
+            _spawn_background_brief_sync(eff, brief_dir, rel_task_dir, slug, "pack")
+            sync_info["bg_sync"] = True
     elif eff.sync_mode == "branch-mr":
         assert planned_sync_branch is not None
         sync_info = _run_in_branch_mr(
@@ -1945,6 +1959,18 @@ def _pack(args: argparse.Namespace) -> dict:
         out["warning"] = "summary_long_prefer_file"
     if sync_hint:
         out["sync_hint"] = sync_hint
+    if ov_relay:
+        _ov_relay_upload_pack(
+            task_id,
+            brief_dir,
+            final_paths,
+            summary,
+            config_path=_arg_opt(args, "config"),
+        )
+        spawn_message = brief_ov.ov_spawn_message(task_id, summary)
+        out["spawn_message"] = spawn_message
+        out["spawn_bytes"] = len(spawn_message.encode("utf-8"))
+        out["ov_relay"] = True
     return out
 
 
@@ -2353,10 +2379,16 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     is_cross_host = bool(meta.get("cross_host")) or bool(
         meta.get("host") and _normalize_host(str(meta["host"])) != eff.host
     )
-    will_sync_now = eff.sync_mode == "rebase-push" or (
-        eff.sync_mode == "auto" and eff.repo_path is not None and (force_sync or is_cross_host)
+    ov_relay = bool(getattr(args, "ov_relay", False))
+    bg_sync = bool(getattr(args, "bg_sync", False))
+    will_sync_now = (
+        not ov_relay
+        and (
+            eff.sync_mode == "rebase-push"
+            or (eff.sync_mode == "auto" and eff.repo_path is not None and (force_sync or is_cross_host))
+        )
     )
-    if will_sync_now and not did_pre_sync:
+    if will_sync_now and not did_pre_sync and not bg_sync:
         _pre_sync_rebase_push(eff, force=True)
         did_pre_sync = True
         if meta_path.is_file():
@@ -2559,17 +2591,21 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
 
         _atomic_write_json(result_json_path, _build_result_payload())
         _atomic_write_text(done_marker_path, f"{now_iso} {args.status}\n")
-        if will_sync_now and rel_task_dir:
-            sync_info = _post_write_rebase_push(
-                eff,
-                rel_task_dir,
-                slug,
-                "record",
-                verified_base_sha=verified_base_sha if args.status == "DONE" else None,
-                done_marker_path=done_marker_path,
-            )
-            if eff.repo_path is not None:
-                sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+        if (will_sync_now or bg_sync) and rel_task_dir:
+            if will_sync_now and not bg_sync:
+                sync_info = _post_write_rebase_push(
+                    eff,
+                    rel_task_dir,
+                    slug,
+                    "record",
+                    verified_base_sha=verified_base_sha if args.status == "DONE" else None,
+                    done_marker_path=done_marker_path,
+                )
+                if eff.repo_path is not None:
+                    sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
+            elif bg_sync and eff.repo_path is not None:
+                _spawn_background_brief_sync(eff, brief_dir, rel_task_dir, slug, "record")
+                sync_info["bg_sync"] = True
 
     pointer = _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_entry_path, sync_info["sync_commit"])
 
@@ -2648,6 +2684,15 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         out["warning"] = "summary_long_prefer_file"
     if sync_hint:
         out["sync_hint"] = sync_hint
+    if ov_relay:
+        _ov_relay_upload_record(
+            brief_id,
+            brief_dir,
+            result_json_path,
+            result_path_pairs,
+            config_path=_arg_opt(args, "config"),
+        )
+        out["ov_relay"] = True
     return out, 0
 
 
@@ -2768,6 +2813,8 @@ def _read_full_result_content(
 
 
 def _inspect(args: argparse.Namespace) -> dict | str:
+    if bool(getattr(args, "ov_relay", False)):
+        return _inspect_ov_relay(args)
     eff = _resolve_effective_config(args)
     did_pre_sync = False
     if eff.sync_mode == "rebase-push" or (
@@ -3020,6 +3067,149 @@ def _sync(args: argparse.Namespace) -> dict:
     }
 
 
+def _spawn_background_brief_sync(
+    eff: EffectiveBriefConfig,
+    brief_dir: Path,
+    rel_task_dir: str,
+    slug: str,
+    phase: str,
+) -> None:
+    if eff.repo_path is None:
+        return
+    log_path = brief_dir / "bg_sync.log"
+    cmd = [
+        sys.executable,
+        "-m",
+        "npc.brief_bg_sync",
+        "--repo-path",
+        str(eff.repo_path),
+        "--remote",
+        eff.remote,
+        "--branch",
+        eff.branch,
+        "--rel-task-dir",
+        rel_task_dir,
+        "--host",
+        eff.host,
+        "--slug",
+        slug,
+        "--phase",
+        phase,
+        "--log",
+        str(log_path),
+    ]
+    subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=str(eff.repo_path),
+    )
+
+
+def _ov_attach_small_paths(
+    client: experience.Client,
+    brief_id: str,
+    paths: list[str],
+) -> None:
+    for p_str in paths:
+        p = Path(p_str.split("@", 1)[0]).expanduser()
+        if not p.is_file():
+            continue
+        try:
+            brief_ov.upload_local_file(client, brief_id, p)
+        except (OSError, ValueError, brief_ov.experience.ExperienceError):
+            continue
+
+
+def _ov_relay_upload_pack(
+    brief_id: str,
+    brief_dir: Path,
+    paths: list[str],
+    summary: str,
+    *,
+    config_path: str | None,
+) -> None:
+    client = brief_ov.open_client(config_path=config_path)
+    meta_p = brief_dir / META_FILENAME
+    brief_p = brief_dir / BRIEF_FILENAME
+    if meta_p.is_file():
+        brief_ov.write_text(client, brief_ov.brief_uri(brief_id, META_FILENAME), meta_p.read_text(encoding="utf-8"))
+    if brief_p.is_file():
+        brief_ov.write_text(client, brief_ov.brief_uri(brief_id, BRIEF_FILENAME), brief_p.read_text(encoding="utf-8"))
+    _ov_attach_small_paths(client, brief_id, paths)
+
+
+def _ov_relay_upload_record(
+    brief_id: str,
+    brief_dir: Path,
+    result_json_path: Path,
+    path_pairs: list[tuple[str, str | None]],
+    *,
+    config_path: str | None,
+) -> None:
+    client = brief_ov.open_client(config_path=config_path)
+    if result_json_path.is_file():
+        brief_ov.write_text(
+            client,
+            brief_ov.brief_uri(brief_id, RESULT_JSON_FILENAME),
+            result_json_path.read_text(encoding="utf-8"),
+        )
+    for p_str, _ in path_pairs:
+        p = Path(p_str.split("@", 1)[0]).expanduser()
+        name = p.name
+        if name == RESULT_MD_FILENAME and p.is_file():
+            brief_ov.write_text(
+                client,
+                brief_ov.brief_uri(brief_id, RESULT_MD_FILENAME),
+                p.read_text(encoding="utf-8"),
+            )
+    flat = [f"{a}@{b}" if b else a for a, b in path_pairs]
+    _ov_attach_small_paths(client, brief_id, flat)
+
+
+def _inspect_ov_relay(args: argparse.Namespace) -> dict | str:
+    brief_arg = args.brief
+    brief_id = brief_arg.split("@", 1)[0].strip()
+    if "/" in brief_id or brief_id.endswith(".json") or brief_id.endswith(".md"):
+        brief_id = Path(brief_arg).parent.name
+    client = brief_ov.open_client(config_path=_arg_opt(args, "config"))
+    materialize = getattr(args, "materialize", None)
+    pull_dir = getattr(args, "pull_dir", None)
+    if materialize:
+        dest = Path(materialize).expanduser()
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in (META_FILENAME, BRIEF_FILENAME, RESULT_JSON_FILENAME, RESULT_MD_FILENAME):
+            raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, name))
+            if raw is not None:
+                (dest / name).write_text(raw, encoding="utf-8")
+        out_dir = dest
+    elif pull_dir:
+        out_dir = Path(pull_dir).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        out_dir = None
+    if args.full:
+        raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, RESULT_MD_FILENAME))
+        if raw is None:
+            raise BriefError("result_md_not_found", f"OpenViking 无 RESULT.md：{brief_id}", exit_code=3)
+        return raw
+    meta_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, META_FILENAME))
+    result_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, RESULT_JSON_FILENAME))
+    meta = json.loads(meta_raw) if meta_raw else {}
+    result_data = json.loads(result_raw) if result_raw else None
+    return {
+        "ok": True,
+        "brief_id": brief_id,
+        "ov_relay": True,
+        "summary": (result_data or {}).get("summary") or meta.get("summary"),
+        "status": (result_data or {}).get("status") or "PENDING",
+        "done": result_data is not None,
+        "materialized": str(out_dir) if materialize else None,
+    }
+
+
 # ============================================================
 # CLI 入口
 # ============================================================
@@ -3027,7 +3217,12 @@ def _sync(args: argparse.Namespace) -> dict:
 
 def cli_pack(args: argparse.Namespace) -> None:
     try:
-        _io.emit(_pack(args))
+        out = _pack(args)
+        if getattr(args, "quiet", False):
+            sys.stdout.write(out.get("spawn_message", "") + "\n")
+            sys.stdout.flush()
+        else:
+            _io.emit(out)
     except BriefError as e:
         _io.emit_error(e.code, e.message, exit_code=e.exit_code)
 
@@ -3036,7 +3231,18 @@ def cli_record(args: argparse.Namespace) -> None:
     try:
         payload, code = _record(args)
         if code == 0:
-            _io.emit(payload)
+            if getattr(args, "quiet", False):
+                line = brief_ov.record_quiet_line(
+                    brief_id=str(payload.get("brief_id", "")),
+                    status=str(payload.get("status", "")),
+                    verify_rc=payload.get("verify_rc"),
+                    pointer=str(payload.get("pointer", "")),
+                    callback_message=str(payload.get("callback_message", "")),
+                )
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+            else:
+                _io.emit(payload)
         else:
             sys.stdout.write(
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
