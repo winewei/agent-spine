@@ -21,7 +21,11 @@ _IP = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 
 def _read_input(path: str | None) -> tuple[str, list[str]]:
     if not path or path == "-":
-        text = sys.stdin.read()
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            text = buf.read().decode("utf-8", errors="replace")
+        else:
+            text = sys.stdin.read().encode("utf-8", errors="replace").decode("utf-8", errors="replace")
     else:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()

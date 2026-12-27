@@ -480,6 +480,58 @@ def _short_head(repo: Path) -> str:
     return proc.stdout.strip()
 
 
+def _enforce_verified_base_unchanged(
+    repo: Path,
+    remote: str,
+    branch: str,
+    verified_base_sha: str,
+    *,
+    rollback_commit: bool = False,
+    done_marker_path: Path | None = None,
+) -> bool:
+    """校验远端分支 tip 仍是 ``verified_base_sha`` 的祖先；返回是否存在远端分支。"""
+    has_remote = _fetch_remote_branch(repo, remote, branch)
+    if not (has_remote and verified_base_sha):
+        return has_remote
+    rem_proc = _run_git(repo, "rev-parse", f"refs/remotes/{remote}/{branch}")
+    rem_sha = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
+    if rem_sha:
+        anc = _run_git(repo, "merge-base", "--is-ancestor", rem_sha, verified_base_sha)
+        if anc.returncode != 0:
+            if rollback_commit:
+                _run_git(repo, "reset", "--mixed", verified_base_sha)
+            if done_marker_path is not None:
+                done_marker_path.unlink(missing_ok=True)
+            raise BriefError(
+                "verify_base_changed",
+                f"校验后远端 {remote}/{branch} 已推进至未参与校验的提交 {rem_sha[:8]}（已校验 HEAD {verified_base_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 record",
+                exit_code=1,
+            )
+    return has_remote
+
+
+def _brief_sync_lock_path(repo: Path) -> Path:
+    try:
+        info = _git_worktree_info(repo)
+        if info is not None:
+            return info[1] / "npc-brief-sync.lock"
+    except Exception:
+        pass
+    try:
+        proc = _run_git(repo, "rev-parse", "--git-common-dir")
+        if proc.returncode == 0 and proc.stdout.strip():
+            common_raw = Path(proc.stdout.strip())
+            common_dir = (
+                common_raw.resolve()
+                if common_raw.is_absolute()
+                else (repo / common_raw).resolve()
+            )
+            return common_dir / "npc-brief-sync.lock"
+    except Exception:
+        pass
+    return Path(tempfile.gettempdir()) / f"npc-brief-sync-{hash(repo)!s}.lock"
+
+
 def _post_write_rebase_push(
     eff: EffectiveBriefConfig,
     rel_task_dir: str,
@@ -494,24 +546,16 @@ def _post_write_rebase_push(
     _ensure_on_target_branch(repo, eff.branch)
 
     def _check_verified_base_unchanged(*, rollback_commit: bool) -> bool:
-        has_remote = _fetch_remote_branch(repo, eff.remote, eff.branch)
-        if not (has_remote and verified_base_sha):
-            return has_remote
-        rem_proc = _run_git(repo, "rev-parse", f"refs/remotes/{eff.remote}/{eff.branch}")
-        rem_sha = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
-        if rem_sha:
-            anc = _run_git(repo, "merge-base", "--is-ancestor", rem_sha, verified_base_sha)
-            if anc.returncode != 0:
-                if rollback_commit:
-                    _run_git(repo, "reset", "--mixed", verified_base_sha)
-                if done_marker_path is not None:
-                    done_marker_path.unlink(missing_ok=True)
-                raise BriefError(
-                    "verify_base_changed",
-                    f"校验后远端 {eff.remote}/{eff.branch} 已推进至未参与校验的提交 {rem_sha[:8]}（已校验 HEAD {verified_base_sha[:8]}），拒绝发布未复验的 DONE，请重新执行 record",
-                    exit_code=1,
-                )
-        return has_remote
+        if not verified_base_sha:
+            return _fetch_remote_branch(repo, eff.remote, eff.branch)
+        return _enforce_verified_base_unchanged(
+            repo,
+            eff.remote,
+            eff.branch,
+            verified_base_sha,
+            rollback_commit=rollback_commit,
+            done_marker_path=done_marker_path,
+        )
 
     if verified_base_sha:
         _check_verified_base_unchanged(rollback_commit=False)
@@ -791,6 +835,60 @@ def _validate_bare_task_id(task_id: str) -> str:
     return task_id
 
 
+def _extract_ov_brief_id(brief_arg: str) -> str:
+    raw = (brief_arg or "").strip()
+    if not raw:
+        raise BriefError("invalid_brief_id", "--brief 不能为空", exit_code=2)
+    brief_id = raw.split("@", 1)[0].strip()
+    if "/" in brief_id or brief_id.endswith(".json") or brief_id.endswith(".md"):
+        brief_id = Path(brief_arg).parent.name
+    return _validate_bare_task_id(brief_id)
+
+
+def _local_brief_dest_dir(brief_id: str, eff: EffectiveBriefConfig) -> Path:
+    validated = _validate_bare_task_id(brief_id)
+    root = eff.local_briefs_root.resolve()
+    dest = (eff.local_briefs_root / validated).resolve()
+    if not dest.is_relative_to(root):
+        raise BriefError("invalid_brief_id", f"--brief 路径越界：{brief_id!r}", exit_code=2)
+    return dest
+
+
+def _find_cross_proj_brief_dir(local_briefs_root: Path, task_id: str) -> Path | None:
+    try:
+        bare = _validate_bare_task_id(task_id)
+    except BriefError:
+        return None
+    root_parent = local_briefs_root.parent.parent
+    if not root_parent.is_dir():
+        return None
+    for cand in sorted(root_parent.glob(f"*/briefs/{bare}")):
+        if (cand / META_FILENAME).is_file():
+            resolved = cand.resolve()
+            try:
+                if resolved.is_relative_to(root_parent.resolve()):
+                    return resolved
+            except ValueError:
+                continue
+    return None
+
+
+def _validate_safe_attachment_basename(name: str) -> str:
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+    ):
+        raise BriefError(
+            "invalid_attachment_name",
+            f"非法附件名：{name!r}",
+            exit_code=2,
+        )
+    return name
+
+
 def _find_task_dir_in_root(root: Path, task_id: str, preferred_host: str | None) -> Path | None:
     if not root.is_dir():
         return None
@@ -937,6 +1035,10 @@ def _resolve_brief_dir(brief_arg: str, eff: EffectiveBriefConfig) -> Path:
         if not local_hit.is_relative_to(eff.local_briefs_root.resolve()):
             raise BriefError("invalid_brief_id", f"--brief 路径越界：{raw!r}", exit_code=2)
         return local_hit
+
+    cross_hit = _find_cross_proj_brief_dir(eff.local_briefs_root, task_id)
+    if cross_hit is not None:
+        return cross_hit
 
     raise BriefError("brief_not_found", f"未找到 task_id 对应的任务：{task_id}", exit_code=3)
 
@@ -2158,6 +2260,8 @@ def _peek_local_meta_for_record(
                 hit = _find_task_dir_in_root(repo_path, raw_path, preferred_host)
             if hit is None:
                 hit = _find_task_dir_in_root(local_briefs_root, raw_path, preferred_host)
+            if hit is None:
+                hit = _find_cross_proj_brief_dir(local_briefs_root, raw_path)
             if hit is not None and (hit / META_FILENAME).is_file():
                 meta_file = hit / META_FILENAME
     if meta_file is None:
@@ -2335,17 +2439,18 @@ def _ov_materialize_brief_from_relay(
     *,
     config_path: str | None,
 ) -> Path:
+    bare_id = _extract_ov_brief_id(brief_id)
     client = brief_ov.open_client(config_path=config_path)
-    dest = (eff.local_briefs_root / brief_id).resolve()
+    dest = _local_brief_dest_dir(bare_id, eff)
     dest.mkdir(parents=True, exist_ok=True)
     for name in (META_FILENAME, BRIEF_FILENAME):
-        raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, name))
+        raw = brief_ov.read_text(client, brief_ov.brief_uri(bare_id, name))
         if raw is not None:
             (dest / name).write_text(raw, encoding="utf-8")
     if not (dest / META_FILENAME).is_file():
         raise BriefError(
             "brief_not_found",
-            f"OpenViking 无 meta.json：{brief_id}",
+            f"OpenViking 无 meta.json：{bare_id}",
             exit_code=3,
         )
     return dest
@@ -2361,11 +2466,12 @@ def _ov_download_attachment_paths(
 ) -> list[str]:
     saved: list[str] = []
     seen: set[str] = set()
+    target_root = dest_dir.resolve()
     for item in path_refs:
         if not isinstance(item, str) or not item.strip():
             continue
-        name = Path(item.split("@", 1)[0]).name
-        if not name or name in seen:
+        name = _validate_safe_attachment_basename(Path(item.split("@", 1)[0]).name)
+        if name in seen:
             continue
         seen.add(name)
         raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, f"attachments/{name}"))
@@ -2377,6 +2483,13 @@ def _ov_download_attachment_paths(
             target = att_root / name
         else:
             target = dest_dir / name
+        dest_file = target.resolve()
+        if not dest_file.is_relative_to(target_root):
+            raise BriefError(
+                "invalid_attachment_name",
+                f"附件落盘路径越界：{name!r}",
+                exit_code=2,
+            )
         target.write_text(raw, encoding="utf-8")
         saved.append(name)
     return saved
@@ -2411,9 +2524,9 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         brief_dir = _resolve_brief_dir(args.brief, eff)
     except BriefError as e:
         if e.code == "brief_not_found" and ov_relay:
-            brief_id = args.brief.split("@", 1)[0].strip()
+            brief_ov_id = _extract_ov_brief_id(args.brief)
             brief_dir = _ov_materialize_brief_from_relay(
-                brief_id, eff, config_path=_arg_opt(args, "config")
+                brief_ov_id, eff, config_path=_arg_opt(args, "config")
             )
             meta_path = brief_dir / META_FILENAME
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -2669,7 +2782,14 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                 if eff.repo_path is not None:
                     sync_hint = _sync_hint(eff.repo_path, eff.remote, eff.branch)
             elif bg_sync and eff.repo_path is not None:
-                _spawn_background_brief_sync(eff, brief_dir, rel_task_dir, slug, "record")
+                _spawn_background_brief_sync(
+                    eff,
+                    brief_dir,
+                    rel_task_dir,
+                    slug,
+                    "record",
+                    verified_base_sha=verified_base_sha if args.status == "DONE" else None,
+                )
                 sync_info["bg_sync"] = True
 
     pointer = _compute_brief_pointer(eff, brief_dir, rel_task_dir, brief_entry_path, sync_info["sync_commit"])
@@ -2750,12 +2870,18 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     if sync_hint:
         out["sync_hint"] = sync_hint
     if ov_relay:
+        explicit_result_md: Path | None = None
+        if result_md_arg:
+            p_md = Path(_split_path_sha(result_md_arg)[0]).expanduser()
+            if p_md.is_file():
+                explicit_result_md = p_md
         _ov_relay_upload_record(
             brief_id,
             brief_dir,
             result_json_path,
             result_path_pairs,
             config_path=_arg_opt(args, "config"),
+            explicit_result_md=explicit_result_md,
         )
         out["ov_relay"] = True
     return out, 0
@@ -3138,6 +3264,8 @@ def _spawn_background_brief_sync(
     rel_task_dir: str,
     slug: str,
     phase: str,
+    *,
+    verified_base_sha: str | None = None,
 ) -> None:
     if eff.repo_path is None:
         return
@@ -3163,6 +3291,8 @@ def _spawn_background_brief_sync(
         "--log",
         str(log_path),
     ]
+    if verified_base_sha:
+        cmd.extend(["--verified-base-sha", verified_base_sha])
     subprocess.Popen(
         cmd,
         start_new_session=True,
@@ -3213,6 +3343,7 @@ def _ov_relay_upload_record(
     path_pairs: list[tuple[str, str | None]],
     *,
     config_path: str | None,
+    explicit_result_md: Path | None = None,
 ) -> None:
     client = brief_ov.open_client(config_path=config_path)
     if result_json_path.is_file():
@@ -3220,6 +3351,12 @@ def _ov_relay_upload_record(
             client,
             brief_ov.brief_uri(brief_id, RESULT_JSON_FILENAME),
             result_json_path.read_text(encoding="utf-8"),
+        )
+    if explicit_result_md is not None and explicit_result_md.is_file():
+        brief_ov.write_text(
+            client,
+            brief_ov.brief_uri(brief_id, RESULT_MD_FILENAME),
+            explicit_result_md.read_text(encoding="utf-8"),
         )
     for p_str, _ in path_pairs:
         p = Path(p_str.split("@", 1)[0]).expanduser()
@@ -3258,10 +3395,7 @@ def _inspect_ov_relay_full_doc(
 
 
 def _inspect_ov_relay(args: argparse.Namespace) -> dict | str:
-    brief_arg = args.brief
-    brief_id = brief_arg.split("@", 1)[0].strip()
-    if "/" in brief_id or brief_id.endswith(".json") or brief_id.endswith(".md"):
-        brief_id = Path(brief_arg).parent.name
+    brief_id = _extract_ov_brief_id(args.brief)
     client = brief_ov.open_client(config_path=_arg_opt(args, "config"))
     materialize = getattr(args, "materialize", None)
     pull_dir = getattr(args, "pull_dir", None)
@@ -3325,6 +3459,8 @@ def cli_pack(args: argparse.Namespace) -> None:
             _io.emit(out)
     except BriefError as e:
         _io.emit_error(e.code, e.message, exit_code=e.exit_code)
+    except brief_ov.experience.ExperienceError as e:
+        _io.emit_error(e.code, e.message, exit_code=1)
 
 
 def cli_record(args: argparse.Namespace) -> None:
@@ -3351,6 +3487,8 @@ def cli_record(args: argparse.Namespace) -> None:
             sys.exit(code)
     except BriefError as e:
         _io.emit_error(e.code, e.message, exit_code=e.exit_code)
+    except brief_ov.experience.ExperienceError as e:
+        _io.emit_error(e.code, e.message, exit_code=1)
 
 
 def cli_inspect(args: argparse.Namespace) -> None:
@@ -3363,6 +3501,8 @@ def cli_inspect(args: argparse.Namespace) -> None:
             _io.emit(res)
     except BriefError as e:
         _io.emit_error(e.code, e.message, exit_code=e.exit_code)
+    except brief_ov.experience.ExperienceError as e:
+        _io.emit_error(e.code, e.message, exit_code=1)
 
 
 def cli_sync(args: argparse.Namespace) -> None:

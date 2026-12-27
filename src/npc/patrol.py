@@ -84,8 +84,7 @@ def scan_snapshot(
         host = str(th.get("host") or snap.get("host") or "?")
         fp = _thread_fingerprint(th)
         prev_fp = wm_threads.get(tid)
-        if prev_fp == fp:
-            continue
+        fingerprint_unchanged = prev_fp == fp
 
         team = str(th.get("team") or "")
         if team == "isolated" or host in isolated_hosts:
@@ -103,6 +102,11 @@ def scan_snapshot(
             alerts.append(
                 {"thread_id": tid, "host": host, "kind": kind, "detail": detail, "ts": _io.now_utc_iso()}
             )
+
+        if fingerprint_unchanged:
+            if age_sec is not None and age_sec > DEFAULT_STALL_SEC and status in ("working", "running"):
+                _emit("stall", f"no update {age_sec}s")
+            continue
 
         if th.get("host_online") is False:
             _emit("offline_host", f"host {host} offline")
