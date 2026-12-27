@@ -2447,6 +2447,12 @@ exit code:
     )
     p_brief_inspect.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径（支持 @SHA 后缀）")
     p_brief_inspect.add_argument("--full", action="store_true", help="输出 RESULT.md 原文")
+    p_brief_inspect.add_argument(
+        "--doc",
+        choices=["auto", "brief", "result"],
+        default="auto",
+        help="--ov-relay --full 时读 RESULT.md / BRIEF.md（auto 无 RESULT 则回退 BRIEF）",
+    )
     p_brief_inspect.add_argument("--ov-relay", action="store_true", help="经 OpenViking HTTP 读取 brief")
     p_brief_inspect.add_argument("--materialize", default=None, help="--ov-relay 时将文件落盘到目录")
     p_brief_inspect.add_argument("--pull-dir", default=None, help="--ov-relay 时下载 attachments 到目录")

@@ -7,7 +7,6 @@ import csv
 import io
 import re
 import sys
-from collections import Counter
 from pathlib import Path
 
 _LOG_TS = re.compile(
@@ -57,10 +56,27 @@ def detect_mode(lines: list[str]) -> str:
     return "log"
 
 
+def _line_ts(line: str) -> str:
+    ts_m = _LOG_TS.search(line) or re.search(r"\d{2}:\d{2}:\d{2}Z?", line)
+    return ts_m.group(0) if ts_m else ""
+
+
+def _is_stack_continuation(line: str) -> bool:
+    if line.startswith(" ") or line.startswith("\t"):
+        return True
+    if "Caused by" in line:
+        return True
+    if "\tat " in line:
+        return True
+    if re.search(r"\bERROR\s+at\s+", line):
+        return True
+    return False
+
+
 def slim_log(lines: list[str], max_lines: int) -> list[str]:
     errors: list[tuple[str, list[str], int, str, str]] = []
-    warns: Counter[str] = Counter()
-    info_states: list[str] = []
+    warn_meta: dict[str, dict[str, object]] = {}
+    info_meta: dict[str, dict[str, object]] = {}
     i = 0
     while i < len(lines):
         ln = lines[i]
@@ -69,25 +85,34 @@ def slim_log(lines: list[str], max_lines: int) -> list[str]:
         ):
             block = [ln]
             j = i + 1
-            while j < len(lines) and (
-                lines[j].startswith(" ") or lines[j].startswith("\t") or "Caused by" in lines[j]
-            ):
+            while j < len(lines) and _is_stack_continuation(lines[j]):
                 block.append(lines[j])
                 j += 1
             tmpl = _norm_template(block[0])
-            ts_m = _LOG_TS.search(ln) or re.search(r"\d{2}:\d{2}:\d{2}", ln)
-            first_ts = ts_m.group(0) if ts_m else ""
-            last_ts = first_ts
+            first_ts = _line_ts(ln)
+            last_ts = _line_ts(block[-1]) or first_ts
             errors.append((tmpl, block, 1, first_ts, last_ts))
             i = j
             continue
         lvl = _LOG_LEVEL.search(ln)
         if lvl and lvl.group(1) in ("WARN", "WARNING"):
-            warns[_norm_template(ln)] += 1
+            key = _norm_template(ln)
+            ts = _line_ts(ln)
+            rec = warn_meta.get(key)
+            if rec is None:
+                warn_meta[key] = {"cnt": 1, "first_ts": ts, "last_ts": ts, "last_raw": ln}
+            else:
+                rec["cnt"] = int(rec["cnt"]) + 1
+                rec["last_ts"] = ts or rec["last_ts"]
+                rec["last_raw"] = ln
         elif lvl and lvl.group(1) == "INFO":
-            st = _norm_template(ln)
-            if not info_states or info_states[-1] != st:
-                info_states.append(st)
+            key = _norm_template(ln)
+            rec = info_meta.get(key)
+            if rec is None:
+                info_meta[key] = {"cnt": 1, "last_raw": ln}
+            else:
+                rec["cnt"] = int(rec["cnt"]) + 1
+                rec["last_raw"] = ln
         i += 1
 
     err_merged: dict[str, tuple[list[str], int, str, str]] = {}
@@ -99,21 +124,26 @@ def slim_log(lines: list[str], max_lines: int) -> list[str]:
             err_merged[tmpl] = (block, 1, fts, lts)
 
     out: list[str] = []
-    for tmpl, (block, cnt, fts, lts) in err_merged.items():
+    for _tmpl, (block, cnt, fts, lts) in err_merged.items():
         out.append(f"--- ERROR block (x{cnt}, first={fts}, last={lts}) ---")
-        if i > 0 and len(lines) > 0:
-            pass
         out.extend(block[: min(len(block), 40)])
         out.append("")
 
-    for pat, cnt in warns.most_common(30):
-        out.append(f"WARN x{cnt}: {pat[:240]}")
+    warn_sorted = sorted(warn_meta.items(), key=lambda kv: int(kv[1]["cnt"]), reverse=True)
+    for _key, rec in warn_sorted[:30]:
+        cnt = int(rec["cnt"])
+        fts = rec["first_ts"]
+        lts = rec["last_ts"]
+        raw = str(rec["last_raw"])
+        out.append(f"WARN x{cnt} (first={fts}, last={lts}): {raw[:240]}")
 
-    if info_states:
+    if info_meta:
         out.append("--- INFO timeline (deduped) ---")
-        stride = max(1, len(info_states) // 20)
-        for st in info_states[::stride]:
-            out.append(st[:200])
+        info_sorted = sorted(info_meta.items(), key=lambda kv: int(kv[1]["cnt"]), reverse=True)
+        for _key, rec in info_sorted[:10]:
+            cnt = int(rec["cnt"])
+            raw = str(rec["last_raw"])
+            out.append(f"INFO x{cnt}: {raw[:200]}")
 
     return out[:max_lines]
 

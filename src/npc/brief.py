@@ -2329,6 +2329,59 @@ def _execute_verify_for_record(
     return rc, log_text, None
 
 
+def _ov_materialize_brief_from_relay(
+    brief_id: str,
+    eff: EffectiveBriefConfig,
+    *,
+    config_path: str | None,
+) -> Path:
+    client = brief_ov.open_client(config_path=config_path)
+    dest = (eff.local_briefs_root / brief_id).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in (META_FILENAME, BRIEF_FILENAME):
+        raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, name))
+        if raw is not None:
+            (dest / name).write_text(raw, encoding="utf-8")
+    if not (dest / META_FILENAME).is_file():
+        raise BriefError(
+            "brief_not_found",
+            f"OpenViking 无 meta.json：{brief_id}",
+            exit_code=3,
+        )
+    return dest
+
+
+def _ov_download_attachment_paths(
+    client: experience.Client,
+    brief_id: str,
+    path_refs: list[str],
+    dest_dir: Path,
+    *,
+    attachments_subdir: bool,
+) -> list[str]:
+    saved: list[str] = []
+    seen: set[str] = set()
+    for item in path_refs:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        name = Path(item.split("@", 1)[0]).name
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, f"attachments/{name}"))
+        if raw is None:
+            continue
+        if attachments_subdir:
+            att_root = dest_dir / "attachments"
+            att_root.mkdir(parents=True, exist_ok=True)
+            target = att_root / name
+        else:
+            target = dest_dir / name
+        target.write_text(raw, encoding="utf-8")
+        saved.append(name)
+    return saved
+
+
 def _record(args: argparse.Namespace) -> tuple[dict, int]:
     if args.run_verify and args.skip_verify_reason:
         raise BriefError(
@@ -2337,12 +2390,18 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
             exit_code=2,
         )
 
+    ov_relay = bool(getattr(args, "ov_relay", False))
     eff = _resolve_effective_config(args, inherit_subagent_sync=True)
     force_sync = bool(getattr(args, "sync", False))
     did_pre_sync = False
 
-    if eff.sync_mode == "rebase-push" or (
-        eff.sync_mode == "auto" and eff.repo_path is not None and (force_sync or _brief_has_missing_local_sha(args.brief, eff))
+    if not ov_relay and (
+        eff.sync_mode == "rebase-push"
+        or (
+            eff.sync_mode == "auto"
+            and eff.repo_path is not None
+            and (force_sync or _brief_has_missing_local_sha(args.brief, eff))
+        )
     ):
         _pre_sync_rebase_push(eff, force=True)
         did_pre_sync = True
@@ -2351,7 +2410,14 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     try:
         brief_dir = _resolve_brief_dir(args.brief, eff)
     except BriefError as e:
-        if e.code == "brief_not_found" and eff.sync_mode == "auto" and eff.repo_path is not None and not did_pre_sync:
+        if e.code == "brief_not_found" and ov_relay:
+            brief_id = args.brief.split("@", 1)[0].strip()
+            brief_dir = _ov_materialize_brief_from_relay(
+                brief_id, eff, config_path=_arg_opt(args, "config")
+            )
+            meta_path = brief_dir / META_FILENAME
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        elif e.code == "brief_not_found" and eff.sync_mode == "auto" and eff.repo_path is not None and not did_pre_sync:
             _pre_sync_rebase_push(eff, force=True)
             did_pre_sync = True
             brief_dir = _resolve_brief_dir(args.brief, eff)
@@ -2379,7 +2445,6 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
     is_cross_host = bool(meta.get("cross_host")) or bool(
         meta.get("host") and _normalize_host(str(meta["host"])) != eff.host
     )
-    ov_relay = bool(getattr(args, "ov_relay", False))
     bg_sync = bool(getattr(args, "bg_sync", False))
     will_sync_now = (
         not ov_relay
@@ -3169,6 +3234,29 @@ def _ov_relay_upload_record(
     _ov_attach_small_paths(client, brief_id, flat)
 
 
+def _inspect_ov_relay_full_doc(
+    client: experience.Client,
+    brief_id: str,
+    doc_mode: str,
+) -> str:
+    result_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, RESULT_MD_FILENAME))
+    brief_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, BRIEF_FILENAME))
+    mode = (doc_mode or "auto").lower()
+    if mode == "result":
+        if result_raw is None:
+            raise BriefError("result_md_not_found", f"OpenViking 无 RESULT.md：{brief_id}", exit_code=3)
+        return result_raw
+    if mode == "brief":
+        if brief_raw is None:
+            raise BriefError("brief_not_found", f"OpenViking 无 BRIEF.md：{brief_id}", exit_code=3)
+        return brief_raw
+    if result_raw is not None:
+        return result_raw
+    if brief_raw is not None:
+        return brief_raw
+    raise BriefError("result_md_not_found", f"OpenViking 无 RESULT.md / BRIEF.md：{brief_id}", exit_code=3)
+
+
 def _inspect_ov_relay(args: argparse.Namespace) -> dict | str:
     brief_arg = args.brief
     brief_id = brief_arg.split("@", 1)[0].strip()
@@ -3177,6 +3265,16 @@ def _inspect_ov_relay(args: argparse.Namespace) -> dict | str:
     client = brief_ov.open_client(config_path=_arg_opt(args, "config"))
     materialize = getattr(args, "materialize", None)
     pull_dir = getattr(args, "pull_dir", None)
+    doc_mode = getattr(args, "doc", "auto") or "auto"
+    meta_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, META_FILENAME))
+    result_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, RESULT_JSON_FILENAME))
+    meta = json.loads(meta_raw) if meta_raw else {}
+    result_data = json.loads(result_raw) if result_raw else None
+    path_refs: list[str] = []
+    for src in (meta.get("paths"), (result_data or {}).get("paths")):
+        if isinstance(src, list):
+            path_refs.extend(str(p) for p in src if p)
+    attachments_saved: list[str] = []
     if materialize:
         dest = Path(materialize).expanduser()
         dest.mkdir(parents=True, exist_ok=True)
@@ -3184,22 +3282,21 @@ def _inspect_ov_relay(args: argparse.Namespace) -> dict | str:
             raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, name))
             if raw is not None:
                 (dest / name).write_text(raw, encoding="utf-8")
+        attachments_saved = _ov_download_attachment_paths(
+            client, brief_id, path_refs, dest, attachments_subdir=True
+        )
         out_dir = dest
     elif pull_dir:
         out_dir = Path(pull_dir).expanduser()
         out_dir.mkdir(parents=True, exist_ok=True)
+        attachments_saved = _ov_download_attachment_paths(
+            client, brief_id, path_refs, out_dir, attachments_subdir=False
+        )
     else:
         out_dir = None
     if args.full:
-        raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, RESULT_MD_FILENAME))
-        if raw is None:
-            raise BriefError("result_md_not_found", f"OpenViking 无 RESULT.md：{brief_id}", exit_code=3)
-        return raw
-    meta_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, META_FILENAME))
-    result_raw = brief_ov.read_text(client, brief_ov.brief_uri(brief_id, RESULT_JSON_FILENAME))
-    meta = json.loads(meta_raw) if meta_raw else {}
-    result_data = json.loads(result_raw) if result_raw else None
-    return {
+        return _inspect_ov_relay_full_doc(client, brief_id, doc_mode)
+    payload: dict = {
         "ok": True,
         "brief_id": brief_id,
         "ov_relay": True,
@@ -3208,6 +3305,9 @@ def _inspect_ov_relay(args: argparse.Namespace) -> dict | str:
         "done": result_data is not None,
         "materialized": str(out_dir) if materialize else None,
     }
+    if attachments_saved:
+        payload["attachments"] = attachments_saved
+    return payload
 
 
 # ============================================================
