@@ -532,6 +532,21 @@ def _brief_sync_lock_path(repo: Path) -> Path:
     return Path(tempfile.gettempdir()) / f"npc-brief-sync-{hash(repo)!s}.lock"
 
 
+def _rollback_failed_brief_git_sync(
+    repo: Path,
+    *,
+    verified_base_sha: str | None = None,
+    head_before_commit: str | None = None,
+    done_marker_path: Path | None = None,
+) -> None:
+    """与 ``_post_write_rebase_push`` 失败路径一致：回滚本次同步提交并移除 DONE。"""
+    reset_to = (verified_base_sha or "").strip() or (head_before_commit or "").strip() or None
+    if reset_to:
+        _run_git(repo, "reset", "--mixed", reset_to)
+    if done_marker_path is not None:
+        done_marker_path.unlink(missing_ok=True)
+
+
 def _post_write_rebase_push(
     eff: EffectiveBriefConfig,
     rel_task_dir: str,
@@ -839,6 +854,19 @@ def _extract_ov_brief_id(brief_arg: str) -> str:
     raw = (brief_arg or "").strip()
     if not raw:
         raise BriefError("invalid_brief_id", "--brief 不能为空", exit_code=2)
+    norm = raw.replace("\\", "/")
+    if any(seg == ".." for seg in norm.split("/")):
+        raise BriefError(
+            "invalid_brief_id",
+            f"--brief 非法路径（禁止 '..' 段）：{raw!r}",
+            exit_code=2,
+        )
+    if norm.endswith("/."):
+        raise BriefError(
+            "invalid_brief_id",
+            f"--brief 非法路径：{raw!r}",
+            exit_code=2,
+        )
     brief_id = raw.split("@", 1)[0].strip()
     if "/" in brief_id or brief_id.endswith(".json") or brief_id.endswith(".md"):
         brief_id = Path(brief_arg).parent.name
@@ -2755,7 +2783,11 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
         verified_base_sha: str | None = None
         if should_verify and verify_cmd:
             verify_rc, verify_log_text, verified_base_sha = _execute_verify_for_record(
-                verify_cmd, meta, eff, args.verify_timeout, use_worktree=will_sync_now
+                verify_cmd,
+                meta,
+                eff,
+                args.verify_timeout,
+                use_worktree=will_sync_now or bg_sync,
             )
             _atomic_write_text(log_file, verify_log_text)
             verify_log_path = str(log_file)
@@ -2789,6 +2821,7 @@ def _record(args: argparse.Namespace) -> tuple[dict, int]:
                     slug,
                     "record",
                     verified_base_sha=verified_base_sha if args.status == "DONE" else None,
+                    done_marker_path=done_marker_path,
                 )
                 sync_info["bg_sync"] = True
 
@@ -3266,6 +3299,7 @@ def _spawn_background_brief_sync(
     phase: str,
     *,
     verified_base_sha: str | None = None,
+    done_marker_path: Path | None = None,
 ) -> None:
     if eff.repo_path is None:
         return
@@ -3293,6 +3327,8 @@ def _spawn_background_brief_sync(
     ]
     if verified_base_sha:
         cmd.extend(["--verified-base-sha", verified_base_sha])
+    if done_marker_path is not None:
+        cmd.extend(["--done-marker-path", str(done_marker_path)])
     subprocess.Popen(
         cmd,
         start_new_session=True,

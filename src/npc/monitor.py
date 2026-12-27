@@ -485,10 +485,10 @@ def run(args: argparse.Namespace) -> None:
             _output(_tick(directory, repo_root, args), args.format)
         else:
             _io.emit(dict(_execute(directory, repo_root, scope, args, command), scope=scope))
-    except (paths.PathsError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        _io.emit_error("monitor_failed", str(exc), exit_code=3)
     except BrokenPipeError:
         return
+    except (paths.PathsError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        _io.emit_error("monitor_failed", str(exc), exit_code=3)
     except KeyboardInterrupt:
         return
 

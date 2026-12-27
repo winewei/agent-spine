@@ -3,20 +3,140 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from npc import brief as brief_mod
+from npc import brief_bg_sync
+from npc import monitor as monitor_mod
 from npc.brief_ov import experience as exp_mod
 from npc.patrol import scan_snapshot
 
 
 def test_extract_ov_brief_id_rejects_traversal():
-    with pytest.raises(brief_mod.BriefError) as ei:
-        brief_mod._extract_ov_brief_id("../evil")
-    assert ei.value.code == "invalid_brief_id"
+    for raw in ("../evil", "../../a/b", "foo/..", "x/.", "a/../b/c"):
+        with pytest.raises(brief_mod.BriefError) as ei:
+            brief_mod._extract_ov_brief_id(raw)
+        assert ei.value.code == "invalid_brief_id"
+        assert ei.value.exit_code == 2
+
+
+def test_monitor_run_broken_pipe_before_oserror(monkeypatch):
+    monkeypatch.setattr(
+        monitor_mod,
+        "_scope",
+        lambda _args: (Path("/tmp/npc-monitor-tick"), None, "run"),
+    )
+    monkeypatch.setattr(
+        monitor_mod,
+        "_tick",
+        lambda _d, _r, _a: {"actions": [], "stopped": True},
+    )
+
+    def _raise_broken_pipe(*_a, **_k):
+        raise BrokenPipeError()
+
+    monkeypatch.setattr(monitor_mod, "_output", _raise_broken_pipe)
+    errors: list = []
+    monkeypatch.setattr(monitor_mod._io, "emit_error", lambda *a, **k: errors.append((a, k)))
+    monitor_mod.run(SimpleNamespace(monitor_cmd="tick", format="json", owner=None))
+    assert errors == []
+
+
+def test_execute_verify_for_record_explicit_worktree_overrides_sync_mode(
+    tmp_path: Path, monkeypatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "m").write_text("1", encoding="utf-8")
+    subprocess.run(["git", "add", "m"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True)
+
+    eff = MagicMock()
+    eff.sync_mode = "off"
+    eff.repo_path = repo
+    meta = {"cwd": str(repo)}
+    added: list[str] = []
+    real_run_git = brief_mod._run_git
+
+    def track_run_git(r, *cmd):
+        if len(cmd) >= 3 and cmd[0] == "worktree" and cmd[1] == "add":
+            added.append(cmd[2])
+            return real_run_git(r, *cmd)
+        return real_run_git(r, *cmd)
+
+    monkeypatch.setattr(brief_mod, "_run_git", track_run_git)
+    monkeypatch.setattr(brief_mod, "_execute_verify_cmd", lambda _c, _d, _t: (0, "ok"))
+
+    brief_mod._execute_verify_for_record("true", meta, eff, 30, use_worktree=True)
+    assert added, "bg_sync / rebase-push 路径应启用干净 worktree 校验"
+
+
+def test_bg_sync_push_failure_removes_done_and_resets_commit(tmp_path: Path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    rel = "briefs/t1"
+    task = repo / rel
+    task.mkdir(parents=True)
+    (task / "meta.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True)
+    head_before = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    done = task / "DONE"
+    done.write_text("2026-01-01 DONE\n", encoding="utf-8")
+    (task / "RESULT.json").write_text('{"ok": true}', encoding="utf-8")
+
+    real_run_git = brief_mod._run_git
+
+    def fail_push(r, *cmd):
+        if cmd and cmd[0] == "push":
+            return MagicMock(returncode=1, stderr="push denied", stdout="")
+        return real_run_git(r, *cmd)
+
+    monkeypatch.setattr(brief_mod, "_run_git", fail_push)
+    monkeypatch.setattr(brief_mod, "_fetch_remote_branch", lambda *a, **k: False)
+    monkeypatch.setattr(brief_mod, "_ensure_on_target_branch", lambda *a, **k: None)
+
+    rc = brief_bg_sync.main(
+        [
+            "--repo-path",
+            str(repo),
+            "--remote",
+            "origin",
+            "--branch",
+            "main",
+            "--rel-task-dir",
+            rel,
+            "--host",
+            "h",
+            "--slug",
+            "s",
+            "--phase",
+            "record",
+            "--log",
+            str(task / "bg_sync.log"),
+            "--done-marker-path",
+            str(done),
+        ]
+    )
+    assert rc == 1
+    assert not done.is_file()
+    head_after = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    assert head_after == head_before
 
 
 def test_local_brief_dest_dir_rejects_escape(tmp_path: Path):
