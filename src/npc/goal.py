@@ -454,10 +454,30 @@ def compute_ready(nodes: list[dict]) -> list[str]:
     return [n["id"] for n in nodes if n.get("status") == "pending" and all(status_by_id.get(d) == "done" for d in n.get("depends_on", []))]
 
 
+_DECIDE_CLI_DAG_KEYS = frozenset({"invalidate", "add_nodes", "nodes"})
+
+
 def _validate_dag_patch(patch: object) -> dict:
     if not isinstance(patch, dict):
         raise GoalError("invalid_dag_patch", "dag_patch 必须是 JSON 对象", 2)
     for key in ("invalidate", "add_nodes", "update_nodes"):
+        if patch.get(key) is not None and not isinstance(patch[key], list):
+            raise GoalError("invalid_dag_patch", f"dag_patch.{key} 必须是数组", 2)
+    return patch
+
+
+def _validate_decide_cli_dag_patch(patch: object) -> dict:
+    if not isinstance(patch, dict):
+        raise GoalError("invalid_dag_patch", "dag_patch 必须是 JSON 对象", 2)
+    unknown = sorted(set(patch.keys()) - _DECIDE_CLI_DAG_KEYS)
+    if unknown:
+        allowed = ", ".join(sorted(_DECIDE_CLI_DAG_KEYS))
+        raise GoalError(
+            "invalid_dag_patch",
+            f"dag_patch 含未知键 {unknown}；允许：{allowed}",
+            2,
+        )
+    for key in ("invalidate", "add_nodes", "nodes"):
         if patch.get(key) is not None and not isinstance(patch[key], list):
             raise GoalError("invalid_dag_patch", f"dag_patch.{key} 必须是数组", 2)
     return patch
@@ -577,8 +597,9 @@ def cli_dag(a: argparse.Namespace) -> dict:
 @_endpoint
 def cli_node(a: argparse.Namespace) -> dict:
     facts = [f.strip() for f in a.facts if f.strip()]
-    if a.status is None and a.note is None and not facts:
-        raise GoalError("missing_update", "至少需要提供 --status、--note 或 --fact 之一", 2)
+    note_val = a.note
+    if a.status is None and note_val is None and not facts:
+        raise GoalError("missing_update", "至少需要提供 --status、--note/--summary 或 --fact 之一", 2)
     project, store = _open_store(a)
     with store.lock("node"):
         _require_goal(store, project)
@@ -586,11 +607,11 @@ def cli_node(a: argparse.Namespace) -> dict:
         target = next((n for n in nodes if n.get("id") == a.node_id), None)
         if target is None:
             raise GoalError("node_not_found", f"节点不存在：{a.node_id}", 3)
-        if a.status is not None or a.note is not None:
+        if a.status is not None or note_val is not None:
             if a.status is not None:
                 target["status"] = a.status
-            if a.note is not None:
-                target["note"] = a.note
+            if note_val is not None:
+                target["note"] = note_val
             _write_dag(store, nodes)
         if facts:
             ts = _io.now_iso()
@@ -819,7 +840,9 @@ def cli_decide(a: argparse.Namespace) -> dict:
     if a.dismiss and not reason:
         raise GoalError("invalid_args", "驳回信号时必须填写 --reason", 2)
     cli_patch_raw = _parse_json_arg(a.dag_patch, a.dag_patch_file, "dag-patch")
-    cli_patch = _validate_dag_patch(cli_patch_raw) if cli_patch_raw is not None else None
+    cli_patch = (
+        _validate_decide_cli_dag_patch(cli_patch_raw) if cli_patch_raw is not None else None
+    )
     project, store = _open_store(a)
     with store.lock("decide"):
         goal = _require_goal(store, project)
@@ -845,9 +868,10 @@ def cli_decide(a: argparse.Namespace) -> dict:
                 n["status"] = "invalidated"
                 invalidated.append(n["id"])
         by_id = {n["id"]: n for n in updated_nodes}
-        for upd in patch.get("update_nodes") or []:
+        node_updates = list(patch.get("update_nodes") or []) + list(patch.get("nodes") or [])
+        for upd in node_updates:
             if not isinstance(upd, dict) or not upd.get("id"):
-                raise GoalError("invalid_dag_patch", "update_nodes 每项必须包含 id", 2)
+                raise GoalError("invalid_dag_patch", "nodes/update_nodes 每项必须包含 id", 2)
             if upd["id"] not in by_id:
                 raise GoalError("node_not_found", f"节点不存在：{upd['id']}", 3)
             for key in ("kind", "title", "depends_on", "assumes", "status", "note"):

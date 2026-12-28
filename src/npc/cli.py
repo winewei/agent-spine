@@ -2359,6 +2359,9 @@ exit code:
     p_brief_pack.add_argument("--mesh-file", default=None, help="覆盖 [brief].mesh_file")
     p_brief_pack.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
     p_brief_pack.add_argument("--config", default=None, help="显式 TOML 配置路径")
+    p_brief_pack.add_argument("-q", "--quiet", action="store_true", help="stdout 仅输出 spawn_message 纯文本")
+    p_brief_pack.add_argument("--bg-sync", action="store_true", help="本地落盘后后台 git 同步")
+    p_brief_pack.add_argument("--ov-relay", action="store_true", help="经 OpenViking HTTP 中继 brief 文件")
     p_brief_pack.set_defaults(
         handler=_make_handler("brief", "cli_pack"), _cmd_path="brief pack"
     )
@@ -2421,6 +2424,9 @@ exit code:
     p_brief_record.add_argument("--branch", default=None, help="覆盖 [brief].branch")
     p_brief_record.add_argument("--timezone", default=None, help="覆盖 [brief].timezone（local | UTC | IANA 时区）")
     p_brief_record.add_argument("--config", default=None, help="显式 TOML 配置路径")
+    p_brief_record.add_argument("-q", "--quiet", action="store_true", help="stdout 仅输出单行 CALLBACK/DONE")
+    p_brief_record.add_argument("--bg-sync", action="store_true", help="本地 record 后后台 git 同步")
+    p_brief_record.add_argument("--ov-relay", action="store_true", help="经 OpenViking HTTP 上传 RESULT")
     p_brief_record.set_defaults(
         handler=_make_handler("brief", "cli_record"), _cmd_path="brief record"
     )
@@ -2441,6 +2447,15 @@ exit code:
     )
     p_brief_inspect.add_argument("--brief", required=True, help="task_id 或 BRIEF.md / meta.json / 目录路径（支持 @SHA 后缀）")
     p_brief_inspect.add_argument("--full", action="store_true", help="输出 RESULT.md 原文")
+    p_brief_inspect.add_argument(
+        "--doc",
+        choices=["auto", "brief", "result"],
+        default="auto",
+        help="--ov-relay --full 时读 RESULT.md / BRIEF.md（auto 无 RESULT 则回退 BRIEF）",
+    )
+    p_brief_inspect.add_argument("--ov-relay", action="store_true", help="经 OpenViking HTTP 读取 brief")
+    p_brief_inspect.add_argument("--materialize", default=None, help="--ov-relay 时将文件落盘到目录")
+    p_brief_inspect.add_argument("--pull-dir", default=None, help="--ov-relay 时下载 attachments 到目录")
     p_brief_inspect.add_argument("--repo-path", default=None, help="覆盖 [brief].repo_path")
     p_brief_inspect.add_argument(
         "--sync-mode",
@@ -2525,7 +2540,7 @@ exit code:
     _add_goal_common(p_goal_node)
     p_goal_node.add_argument("--id", dest="node_id", required=True, help="节点 id")
     p_goal_node.add_argument("--status", choices=["pending", "active", "done", "invalidated", "blocked"], default=None, help="新状态")
-    p_goal_node.add_argument("--note", default=None, help="节点备注")
+    p_goal_node.add_argument("--note", "--summary", dest="note", default=None, help="节点备注（--summary 同义）")
     p_goal_node.add_argument("--fact", dest="facts", action="append", default=[], help="追加到 live-memory.md 的事实（可重复）")
     p_goal_node.set_defaults(handler=_make_handler("goal", "cli_node"), _cmd_path="goal node")
 
@@ -2556,6 +2571,21 @@ exit code:
     p_goal_decide.add_argument("--dag-patch-file", default=None, help="采纳时覆盖信号自带的补丁 JSON 文件路径")
     p_goal_decide.add_argument("--actor", choices=["human", "calibrator", "session"], default="session", help="操作角色（默认 session）")
     p_goal_decide.set_defaults(handler=_make_handler("goal", "cli_decide"), _cmd_path="goal decide")
+
+    p_slim = sub.add_parser("slim", help="大日志/diff/表格确定性压缩")
+    p_slim.add_argument("file", nargs="?", default="-", help="输入文件（默认 stdin）")
+    p_slim.add_argument("--mode", choices=["auto", "log", "diff", "table"], default="auto")
+    p_slim.add_argument("--max-lines", type=int, default=120, dest="max_lines")
+    p_slim.set_defaults(handler=_make_handler("slim", "cli_main"), _cmd_path="slim")
+
+    p_patrol = sub.add_parser("patrol", help="跨主机会话进展巡检")
+    sub_patrol = p_patrol.add_subparsers(dest="patrol_cmd", required=True)
+    p_patrol_scan = sub_patrol.add_parser("scan", help="对比 threads 快照与 watermark")
+    p_patrol_scan.add_argument("--input", required=True, help="threads_snapshot.json 路径")
+    p_patrol_scan.add_argument("--watermark-file", default=None, dest="watermark_file")
+    p_patrol_scan.add_argument("--out-board", default=None, dest="out_board")
+    p_patrol_scan.add_argument("--json", action="store_true", help="输出 JSON 而非 Markdown")
+    p_patrol_scan.set_defaults(handler=_make_handler("patrol", "cli_scan"), _cmd_path="patrol scan")
 
     return parser
 

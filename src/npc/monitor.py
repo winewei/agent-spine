@@ -390,11 +390,14 @@ def render_line(result: dict, fresh: frozenset | set = frozenset()) -> str:
 
 
 def _output(result: dict, fmt: str, fresh: frozenset | set = frozenset()) -> None:
-    if fmt == "line":
-        sys.stdout.write(render_line(result, fresh) + "\n")
-        sys.stdout.flush()
-    else:
-        _io.emit(result)
+    try:
+        if fmt == "line":
+            sys.stdout.write(render_line(result, fresh) + "\n")
+            sys.stdout.flush()
+        else:
+            _io.emit(result)
+    except BrokenPipeError:
+        raise
 
 
 class Emitter:
@@ -469,6 +472,10 @@ def run(args: argparse.Namespace) -> None:
                 emit = Emitter(args.remind_seconds)
                 while True:
                     result = _tick(directory, repo_root, args)
+                    if getattr(args, "once", False) and result.get("actions"):
+                        fresh = frozenset(a["id"] for a in result["actions"])
+                        _output(result, args.format, fresh)
+                        return
                     if emit(result, time.monotonic()):
                         _output(result, args.format, emit.fresh)
                     if result["stopped"]:
@@ -478,6 +485,8 @@ def run(args: argparse.Namespace) -> None:
             _output(_tick(directory, repo_root, args), args.format)
         else:
             _io.emit(dict(_execute(directory, repo_root, scope, args, command), scope=scope))
+    except BrokenPipeError:
+        return
     except (paths.PathsError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         _io.emit_error("monitor_failed", str(exc), exit_code=3)
     except KeyboardInterrupt:
@@ -545,6 +554,8 @@ def add_parser(sub) -> None:
                            help="json：完整结构（默认，stdout 契约）；line：一行纯文本，供宿主 context 使用")
         if name == "follow":
             p.add_argument("--interval", type=_positive, default=60)
+            p.add_argument("--once", action="store_true",
+                           help="首次出现非空待处理动作后输出并退出")
             p.add_argument("--remind-seconds", type=_positive, default=1800,
                            help="未处理动作的重复提醒间隔")
         if name in {"register", "finish", "cancel"}:
